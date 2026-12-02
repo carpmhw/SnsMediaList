@@ -51,7 +51,7 @@ SNS Media List 是一個低併發 Web 工具，可分析支援的 Instagram 貼�
 | 帳號頁、feed、搜尋、thread 批次、ZIP、轉碼與畫質選擇 | 不支援 |
 | HLS/DASH adaptive stream 合併 | 不支援 |
 
-公開可見不代表匿名模式一定能存取。Instagram、X 或 `gallery-dl` 可能要求登入、限制訪客 token 或套用 rate limit；未配置平台 Cookie 時，本服務不支援私人貼文，精確 Story 也只會嘗試匿名擷取。Instagram Story 通常需要 authenticated cookies；Cookie 部署與錯誤診斷請參閱[平台 Cookie 驗證](OPERATIONS.md#平台-cookie-驗證)及 [Story 擷取診斷](OPERATIONS.md#instagram-story-extraction-diagnostics)。
+公開可見不代表匿名模式一定能存取。Instagram、X 或 `gallery-dl` 可能要求登入、限制訪客 token 或套用 rate limit；未配置平台 Cookie 時，本服務不支援私人貼文，精確 Story 也只會嘗試匿名擷取。Instagram Story 通常需要 authenticated cookies；Cookie 部署與錯誤診斷請參閱[平台 Cookie 掛載、輪替與撤銷](OPERATIONS.md#平台-cookie-掛載輪替與撤銷)及 [Story 擷取診斷](OPERATIONS.md#instagram-story-擷取診斷)。
 
 Story 清單以一次擷取當下可見內容為準，每則保留自己的檔名並可個別勾選下載；帶數字 ID 的網址仍只取單則，分享 query 不改變範圍。清單預設及最高 20 則，operator 已設定較低上限時仍生效；超量整次拒絕並提醒改貼單則連結，不截斷成前 20 則、不核發部分 token。
 
@@ -161,7 +161,7 @@ SNS_MEDIA_X_COOKIE_HOST_FILE=/srv/secrets/x.cookies.txt \
   docker compose -f docker-compose.yaml -f docker-compose.x-auth.yaml up -d --build
 ```
 
-配置 Instagram Cookie 後，所有服務使用者都可能間接使用 operator 帳號的 Story 可見權限，包括私人、Close Friends 或受眾限定內容。服務不提供個別使用者的權限隔離，只適合本人或可信內網。兩平台同時啟用、輪替、撤銷與回復匿名模式請參閱 [操作指南](OPERATIONS.md#平台-cookie-驗證)。既有部署須沿用原 Compose project 與完整 overlays。
+配置 Instagram Cookie 後，所有服務使用者都可能間接使用 operator 帳號的 Story 可見權限，包括私人、Close Friends 或受眾限定內容。服務不提供個別使用者的權限隔離，只適合本人或可信內網。兩平台同時啟用、輪替、撤銷與回復匿名模式請參閱 [操作指南](OPERATIONS.md#平台-cookie-掛載輪替與撤銷)。既有部署須沿用原 Compose project 與完整 overlays。
 
 ## REST API
 
@@ -189,7 +189,7 @@ MCP Server **預設關閉**，啟用後透過同一 app 的 `/mcp` 提供 **Stre
 docker compose -f docker-compose.yaml -f docker-compose.mcp.yaml up -d --build
 ```
 
-將 MCP Client 的 Streamable HTTP endpoint 設為 `http://127.0.0.1:8000/mcp`，不需要新增 port。已有部署須沿用原 project 與全部 Cookie overlays；協定檢查、設定及回復流程見 [MCP 操作指南](OPERATIONS.md#mcp-deployment)。本機 Uvicorn 可使用 `SNS_MEDIA_MCP_ENABLED=true` 環境變數；Compose 的固定 environment 必須以 override 覆寫。
+將 MCP Client 的 Streamable HTTP endpoint 設為 `http://127.0.0.1:8000/mcp`，不需要新增 port。已有部署須沿用原 project 與全部 Cookie overlays；協定檢查、設定及回復流程見 [MCP 操作指南](OPERATIONS.md#mcp-部署)。本機 Uvicorn 可使用 `SNS_MEDIA_MCP_ENABLED=true` 環境變數；Compose 的固定 environment 必須以 override 覆寫。
 
 Tool input（只接受一個長度 1–2048 的 URL 字串）：
 
@@ -207,11 +207,13 @@ Tool input（只接受一個長度 1–2048 的 URL 字串）：
 
 Compose 請使用自行管理的 deployment-owned override；LAN／reverse proxy 範例與完整驗證規則見[公開媒體 Origin](OPERATIONS.md#公開媒體-origin-與-lan-override)。
 
+若外部收件者需要直接開啟連結，可使用 Cloudflare Tunnel 的 [Nginx 媒體專用入口](OPERATIONS.md#cloudflare-tunnel-媒體專用入口)，或讓 [`cloudflared` 直接依路徑代理](OPERATIONS.md#方式-2cloudflared-直接代理不使用-nginx)。專用網域只提供下載、預覽與佔位圖；首頁、擷取 API 和 `/mcp` 保留在私有入口。持有有效短效 token 的人即可存取，部署時須為 token 路徑設定 Bypass cache。
+
 ### 請求限制與存取邊界
 
 所有 MCP Client 共用限流身分：預設同時最多一個 MCP extraction，每 60 秒最多 **10 個 POST**，其中 1 個保留給匹配的 legacy cancellation；握手與工具列表也消耗一般額度。REST／MCP 合計受 `SNS_MEDIA_MAX_EXTRACTIONS` 約束，超限不排隊。
 
-MCP 僅適合 loopback、可信網路或有驗證的 reverse proxy，目前沒有 OAuth／個別使用者授權；啟用平台 Cookie 後，MCP 使用者也可能間接使用 operator 帳號的可見權限。Host／Origin 設定及限流細節見[操作指南](OPERATIONS.md#mcp-deployment)。
+MCP 僅適合 loopback、可信網路或有驗證的 reverse proxy，目前沒有 OAuth／個別使用者授權；啟用平台 Cookie 後，MCP 使用者也可能間接使用 operator 帳號的可見權限。Host／Origin 設定及限流細節見[操作指南](OPERATIONS.md#mcp-部署)。
 
 ## 安全設計
 
@@ -257,7 +259,7 @@ uv run mypy src
 uv run python scripts/check_function_docstrings.py src tests scripts
 ```
 
-依變更範圍追加 [gallery-dl contract、容器、Nginx 與安全檢查](OPERATIONS.md#自動化檢查)。瀏覽器測試可能因對應引擎 runtime 不可用而跳過，須逐引擎與通過結果分開記錄；Playwright WebKit 不等於實體 Safari 驗收。真實平台驗證僅使用 [owner-controlled 內容](OPERATIONS.md#owner-controlled-manual-smoke-tests)。
+依變更範圍追加 [gallery-dl contract、容器、Nginx 與安全檢查](OPERATIONS.md#自動化檢查)。瀏覽器測試可能因對應引擎 runtime 不可用而跳過，須逐引擎與通過結果分開記錄；Playwright WebKit 不等於實體 Safari 驗收。真實平台驗證僅使用 [owner-controlled 內容](OPERATIONS.md#人工-smoke-驗證)。
 
 ## 專案結構
 
@@ -292,7 +294,7 @@ OPERATIONS.md         部署、設定、診斷與驗證指南
 | `extraction_timeout` | 504 | 擷取超過既有期限，請稍後再試 |
 | `token_expired` | 410 | Token 已超過 TTL，請重新分析 |
 
-API 不會回傳 upstream media URL、Cookie、credentials、raw extractor output 或 stack trace。請勿在 issue、log 或錯誤回報中貼出 media token、Cookie 或敏感 URL。管理者可依[故障排除](OPERATIONS.md#故障排除)查詢安全事件；Story 的公開錯誤與內部診斷分層見 [Story 診斷](OPERATIONS.md#instagram-story-extraction-diagnostics)。
+API 不會回傳 upstream media URL、Cookie、credentials、raw extractor output 或 stack trace。請勿在 issue、log 或錯誤回報中貼出 media token、Cookie 或敏感 URL。管理者可依[故障排除](OPERATIONS.md#故障排除)查詢安全事件；Story 的公開錯誤與內部診斷分層見 [Story 診斷](OPERATIONS.md#instagram-story-擷取診斷)。
 
 Story 的帳號解析可能先於 Story 清單查詢失敗。明確 `Requested user could not be found` 會回傳 `extraction_failed`／502，而非表示 Story 已失效；真正 Story 不存在或未辨明對象的 NotFound／404 仍依既有 `story_unavailable` 契約處理。同帳號在瀏覽器可見或已配置 Cookie，不能證明服務使用的 API 工作階段有效，也不能只由 `not_found` 日誌判定 Story 已過期。
 

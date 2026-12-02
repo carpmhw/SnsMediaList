@@ -4,14 +4,23 @@
 
 | 工作 | 入口 |
 | --- | --- |
-| 首次啟動、調整環境變數 | [部署](#部署)、[設定](#設定) |
-| 以平台帳號擷取 | [Cookie 掛載、輪替與撤銷](#平台-cookie-驗證) |
-| 啟用 MCP 或設定絕對媒體連結 | [MCP deployment](#mcp-deployment) |
-| 設定外部入口 | [Reverse proxy](#reverse-proxy-logging)、[Trusted proxy](#trusted-proxy) |
+| 首次啟動、調整環境變數 | [安全不變條件](#安全不變條件)、[部署](#部署)、[設定](#設定) |
+| 以平台帳號擷取 | [平台 Cookie 掛載、輪替與撤銷](#平台-cookie-掛載輪替與撤銷) |
+| 啟用 MCP 或設定絕對媒體連結 | [MCP 部署](#mcp-部署) |
+| 設定外部入口 | [私有 reverse proxy](#私有-reverse-proxy-與日誌遮蔽)、[Trusted proxy](#trusted-proxy) |
+| 讓外部收件者開啟短效媒體連結 | [Cloudflare Tunnel 媒體專用入口](#cloudflare-tunnel-媒體專用入口) |
+| 確認支援的網址與 Story 清單上限 | [支援範圍與 Story 清單](#支援範圍與-story-清單) |
 | 更新與回復版本 | [升級與 rollback](#升級與-rollback) |
-| 分析、下載或預覽異常 | [故障排除](#故障排除)、[下載診斷](#安全下載診斷)、[Story 診斷](#instagram-story-extraction-diagnostics)、[縮圖](#預覽與縮圖) |
-| 驗證修改與部署 | [自動化檢查](#自動化檢查)、[人工驗證](#owner-controlled-manual-smoke-tests) |
+| 分析、下載或預覽異常 | [故障排除](#故障排除)、[下載診斷](#安全下載診斷)、[Story 診斷](#instagram-story-擷取診斷)、[extractor 相容性](#instagram-extractor-相容性排查)、[縮圖](#預覽與縮圖) |
+| 資料夾下載與原始媒體檢視 | [資料夾下載與手機驗收](#資料夾下載與手機驗收)、[原始媒體檢視政策](#原始媒體檢視政策) |
+| 驗證修改與部署 | [自動化檢查](#自動化檢查)、[人工 smoke 驗證](#人工-smoke-驗證)、[檢視器人工驗收](#檢視器人工驗收) |
 | 從來源頁帶入網址 | [桌面書籤工具驗收](#桌面書籤工具驗收) |
+
+## 安全不變條件
+
+- 不得將 Cookie value、credentials、extractor config、proxy credentials、token、request body 或完整 upstream media URL 放入 environment、command line 或 log。
+- 平台 Cookie 只能透過下方 read-only file mount 提供；服務仍須維持 loopback binding 或受信任 ingress。
+- 維持 Uvicorn `--no-access-log`；application 與 reverse proxy 都不得記錄 token path 或 raw extractor output，也不得為排錯略過 host、DNS、MIME、redirect 或 byte-limit check。
 
 ## 部署
 
@@ -43,7 +52,13 @@ Compose 的執行限制如下：
 
 ### 既有部署與停止
 
-既有部署先依 [Compose labels 確認實際服務](#instagram-extractor-compatibility)；後續指令沿用相同 `-p <project>`、`-f` 檔案與 Cookie overlays，避免啟動第二個 project。
+操作既有部署前，先依 Compose labels 找出實際的 project、service 與容器。在目前目錄執行 `docker compose ps` 沒有結果，或出現 `service app is not running`，不代表主機上沒有運作中的服務：
+
+```bash
+docker ps --filter label=com.docker.compose.service=app --format '{{.ID}} {{.Names}} {{.Image}} {{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.service"}}'
+```
+
+後續指令沿用相同 `-p <project>`、`-f` 檔案與 Cookie overlays，避免啟動第二個 project。
 
 | Compose 檔案 | 用途 |
 | --- | --- |
@@ -60,7 +75,9 @@ docker compose stop -t 10 app
 docker compose down
 ```
 
-`stop` 停止服務，`down` 另移除該 project 的容器與網路。重新啟動後，舊媒體 token 與 MCP session 無法恢復，使用者須重新連線並分析。
+`stop` 停止服務，`down` 另移除該 project 的容器與網路。
+
+**重啟的影響：** 停止、重新啟動或重新建立容器（包括套用設定、切換 overlay、升級與 rollback）都會清除所有 process-local 狀態。已發出的媒體 token、限流計數、縮圖快取與 MCP session 都無法恢復，使用者須重新連線並重新分析。其他章節提到「重新建立 app」時皆適用此說明。
 
 ## 設定
 
@@ -152,9 +169,46 @@ Timeout 不全是整檔期限，詳見[批次、下載與 timeout](#批次下載
 | `SNS_MEDIA_INSTAGRAM_COOKIE_FILE` | 未設定；Instagram overlay 設為 `/run/secrets/instagram.cookies.txt` |
 | `SNS_MEDIA_X_COOKIE_FILE` | 未設定；X overlay 設為 `/run/secrets/x-cookies.txt` |
 
-Cookie 設定值是**容器內檔案路徑**，不是 Cookie 內容或主機掛載來源；本機 Uvicorn 則使用該 process 可讀的絕對路徑。檔案須為可讀、非空的一般檔案，生命週期見[平台 Cookie 驗證](#平台-cookie-驗證)。
+Cookie 設定值是**容器內檔案路徑**，不是 Cookie 內容或主機掛載來源；本機 Uvicorn 則使用該 process 可讀的絕對路徑。檔案須為可讀、非空的一般檔案，生命週期見[平台 Cookie 掛載、輪替與撤銷](#平台-cookie-掛載輪替與撤銷)。
 
-## MCP deployment
+<a id="平台-cookie-驗證"></a>
+## 平台 Cookie 掛載、輪替與撤銷
+
+平台 Cookie 是 bearer credential。任何服務使用者都可能間接使用 operator 的 Instagram 或 X 帳號，讀取該帳號可見的私人、Close Friends 或受眾限定 Story，以及受保護或限定受眾的 X 貼文；服務沒有 per-user authorization，只適合可信網路與低權限專用帳號。
+
+將 Netscape `cookies.txt` 放在受限目錄，確認 container UID 10001 可讀，再使用對應 override：
+
+```bash
+# Instagram
+SNS_MEDIA_INSTAGRAM_COOKIE_HOST_FILE=/srv/secrets/instagram.cookies.txt \
+  docker compose -f docker-compose.yaml -f docker-compose.instagram-auth.yaml up -d --build
+
+# X
+SNS_MEDIA_X_COOKIE_HOST_FILE=/srv/secrets/x.cookies.txt \
+  docker compose -f docker-compose.yaml -f docker-compose.x-auth.yaml up -d --build
+```
+
+部署前可將 `up -d --build` 改成 `config --quiet` 驗證 Compose。Override 只掛載 read-only file，並停用 Cookie 更新；不使用 override 即為匿名模式。
+
+同時啟用兩平台時合併兩份 overlays，並在後續指令保留相同路徑與組合；需要 MCP 時再加 `-f docker-compose.mcp.yaml`：
+
+```bash
+export SNS_MEDIA_INSTAGRAM_COOKIE_HOST_FILE=/srv/secrets/instagram.cookies.txt
+export SNS_MEDIA_X_COOKIE_HOST_FILE=/srv/secrets/x.cookies.txt
+docker compose -f docker-compose.yaml \
+  -f docker-compose.instagram-auth.yaml -f docker-compose.x-auth.yaml config --quiet
+docker compose -f docker-compose.yaml \
+  -f docker-compose.instagram-auth.yaml -f docker-compose.x-auth.yaml up -d --build
+```
+
+輪替時撤銷舊 session。Application 不快取 Cookie：保留 inode 覆寫 host file 後，新的 extractor process 會重新讀取；若用 rename 更換 inode，以原部署設定重新建立 container，確保掛載新檔。進行中的 process 不會熱重載。
+
+短效 token 不含 Cookie；Cookie 輪替不會自動撤銷已發出的 token，須等待 TTL 到期或重新啟動 service。CDN preview／download 不會攜帶 Cookie，需要 session 的 CDN 會 fail closed；兩平台共用 UID，並非 per-platform sandbox。
+
+回復匿名模式：以原 project 和全部使用中的 overlays 執行 `docker compose down`，再以相同 project、不含 auth overlays 的設定啟動；同時撤銷平台 session。重建的影響見[既有部署與停止](#既有部署與停止)。
+
+<a id="mcp-deployment"></a>
+## MCP 部署
 
 MCP 預設關閉，啟用時在同一 port 提供 `/mcp` **Streamable HTTP** 與單一 `extract_media`。沿用 loopback host publish、單 worker、唯讀 filesystem 與既有 CONNECT proxy／Cookie 邊界；`/healthz` 始終只表示 liveness，不建立 MCP session 或連線平台。
 
@@ -167,7 +221,7 @@ uv run python scripts/mcp_smoke.py http://127.0.0.1:8000/mcp
 uv run python scripts/mcp_smoke.py http://127.0.0.1:8000/mcp --mode legacy
 ```
 
-已有部署先確認 Compose labels，沿用**相同 project**、原 `-p` 與完整 Cookie／image overlays；啟用 overlay 只改 environment，不新增 port。Base Compose 的 `SNS_MEDIA_MCP_ENABLED` 為固定 false，單改 shell／`.env` 不會啟用 MCP。本機 Uvicorn 可用 `SNS_MEDIA_MCP_ENABLED=true`，仍須 `--workers 1 --no-access-log`。
+已有部署先依[既有部署與停止](#既有部署與停止)確認 Compose labels，沿用**相同 project**、原 `-p` 與完整 Cookie／image overlays；啟用 overlay 只改 environment，不新增 port。Base Compose 的 `SNS_MEDIA_MCP_ENABLED` 為固定 false，單改 shell／`.env` 不會啟用 MCP。本機 Uvicorn 可用 `SNS_MEDIA_MCP_ENABLED=true`，仍須 `--workers 1 --no-access-log`。
 
 Smoke 預設只驗證連線、SDK 所需的 initialize／version negotiation、server 名稱與唯一 tool schema，不呼叫 Instagram／X。現代協定可能沒有 session ID，不能據此判定失敗。選用 live extraction 使用 `--url-file <暫存 URL 檔>`，僅限 owner-controlled 內容；不把真實 URL 放入 repository、CI、log 或 shell command history，完成後移除暫存檔。輸出不回顯 URL、token 或結果全文，live smoke 不作為 release gate。
 
@@ -180,13 +234,22 @@ Smoke 預設只驗證連線、SDK 所需的 initialize／version negotiation、s
 - 自訂 origins 必須同時配置 hosts；單獨 Origin allowlist 在 Settings validation 拒絕，避免啟動後全部 Host 都被 421 拒絕。
 - `SNS_MEDIA_PUBLIC_BASE_URL`：optional canonical external origin，只在 MCP mapping layer 格式化 preview／download URL；預設未設定，REST API 一律保留相對連結。不能從 Request Host、X-Forwarded-Host、Forwarded、X-Forwarded-Proto、request.base_url 或 allowlist 推導。
 - 所有 MCP Client 共用 `mcp` identity，預設同時最多一個 MCP extraction；REST／MCP 共用 `SNS_MEDIA_MAX_EXTRACTIONS`，不建立第二組 slot 或 queue。
-- 每 60 秒最多 **10 個 MCP POST**（沿用 `SNS_MEDIA_RATE_LIMIT_EXTRACTION_ATTEMPTS`／window），其中 9 個一般 POST、1 個只保留給同一 session 中 active `extract_media` 的 legacy cancellation。initialize、notifications、list-tools、tool calls 與 malformed POST 消耗一般額度；不匹配的 cancellation 也算一般 POST，每個 HTTP POST 只計一次。一般額度用盡時，boundary 仍讀取一個有界 body 以辨識匹配 cancellation；其他 request 回傳 HTTP 429／`local_rate_limited`／Retry-After。REST／media identity churn 不會重置固定 MCP bucket；GET／DELETE 不消耗這個 POST budget。
+- 每 60 秒最多 **10 個 MCP POST**（沿用 `SNS_MEDIA_RATE_LIMIT_EXTRACTION_ATTEMPTS`／window）：
+  - 其中 9 個是一般 POST，1 個只保留給同一 session 中 active `extract_media` 的 legacy cancellation。
+  - initialize、notifications、list-tools、tool calls 與 malformed POST 消耗一般額度；不匹配的 cancellation 也算一般 POST，每個 HTTP POST 只計一次。
+  - 一般額度用盡時，boundary 仍讀取一個有界 body 以辨識匹配 cancellation；其他 request 回傳 HTTP 429／`local_rate_limited`／Retry-After。
+  - REST／media identity churn 不會重置固定 MCP bucket；GET／DELETE 不消耗這個 POST budget。
 - MCP 啟用時 extraction attempt limit 至少 2；過低的 quota 可能不足以完成 legacy handshake，建議維持預設值。固定 MCP bucket 與 client identity LRU 分離，總 retained state 上限為 identity capacity 加一個固定大小 bucket。
 - SDK legacy session 固定最多 32 個，閒置期限沿用 token TTL；沒有持久 session store。Transport sessionless 不表示 token／limiters 能跨 worker，共享狀態仍只在單 process。
 
 ### 公開媒體 Origin 與 LAN override
 
-`SNS_MEDIA_PUBLIC_BASE_URL` 只接受 `http://host[:port]` 或 `https://host[:port]`，沿用 ASCII DNS／IP authority 政策；支援 `http://[2001:db8::10]:8000`，明確 port 須為 1–65535。單一 root trailing slash 會移除，例如 `https://sns.example.com/` → `https://sns.example.com`。空字串、credentials、wildcard、非 root／encoded path、query／fragment（即使只有 `?`／`#`）、whitespace、CR/LF、控制字元、反斜線、非法 authority／port／IPv6 都會在 Settings validation 被拒絕，不會先修剪或進行 DNS／HTTP 探測。
+`SNS_MEDIA_PUBLIC_BASE_URL` 的格式規則：
+
+- 只接受 `http://host[:port]` 或 `https://host[:port]`，沿用 ASCII DNS／IP authority 政策；支援 `http://[2001:db8::10]:8000`，明確 port 須為 1–65535。
+- 單一 root trailing slash 會移除，例如 `https://sns.example.com/` → `https://sns.example.com`。
+- 空字串、credentials、wildcard、非 root／encoded path、query／fragment（即使只有 `?`／`#`）、whitespace、CR/LF、控制字元、反斜線、非法 authority／port／IPv6 都會在 Settings validation 被拒絕。
+- 驗證時不會先修剪輸入，也不進行 DNS／HTTP 探測。
 
 公開 URL path prefix 不受支援，部署須讓 `/api/media/` 與 `/placeholder.svg` 可在該 origin root 取得。Operator 應設定 Client 真正能存取的 canonical external origin；設定正確不代表網路一定可達。可信 LAN 可用 HTTP，正式或跨不可信網路建議 HTTPS。
 
@@ -210,9 +273,10 @@ docker compose -f docker-compose.yaml -f docker-compose.mcp.yaml -f compose.publ
 
 `SNS_MEDIA_MCP_ALLOWED_HOSTS` 驗證 incoming Host，`SNS_MEDIA_MCP_ALLOWED_ORIGINS` 驗證 incoming Origin；`SNS_MEDIA_PUBLIC_BASE_URL` 則建立 outgoing media URL。三者不互相推導；公開 origin 不自動加入 allowlists、不提供 authentication，也不關閉 DNS-rebinding protection。
 
-### Reverse proxy、Host／Origin 與驗證
+<a id="reverse-proxyhostorigin-與驗證"></a>
+### 經 reverse proxy 存取 MCP
 
-`deploy/nginx/sns-media-list.conf` 的 exact `/mcp` location 繼承原 authentication、停用 access log、移除 credentials，並提供 64 KiB body、無 buffering 的 Streamable HTTP 與 300 秒 read timeout；REST 的 4 KiB body 與媒體串流設定維持獨立。調整 app body limit／extraction timeout 時須同步 proxy 的 body／timeout 邊界。
+私有入口的一般要求見[私有 reverse proxy 與日誌遮蔽](#私有-reverse-proxy-與日誌遮蔽)。`deploy/nginx/sns-media-list.conf` 的 exact `/mcp` location 繼承原 authentication、停用 access log、移除 credentials，並提供 64 KiB body、無 buffering 的 Streamable HTTP 與 300 秒 read timeout；REST 的 4 KiB body 與媒體串流設定維持獨立。調整 app body limit／extraction timeout 時須同步 proxy 的 body／timeout 邊界。
 
 範例 proxy 以 `$host` 轉送 Host（不含 port），必須為該精確值配置 app allowlist；Origin 使用 Client 實際發送的 scheme／host／port。以下是示意 deployment override，替換成自己的 ingress 值並沿用原部署 overlays：
 
@@ -263,7 +327,11 @@ Host／Origin 防護不是身份驗證。MCP 只適合本人／可信網路或�
 
 `media_type` 為 `image` 或 `video`，X 動畫 GIF 以 `video` 表示；缺少的作者、描述、尺寸或時長可為 null。媒體維持來源順序、最多 20 項，精確 Story 只輸出一個主要媒體。
 
-MCP `extract_media` 共用 `/stories/<username>/` 帳號 Story 清單：群組 post_url 為帳號 Stories canonical URL，逐則 filename／token 保持獨立，最多 20 項且較低設定仍生效。超量安全 isError、無部分 structured content 或 token；Cookie 仍為 operator 共用工作階段，並非 Client 個別授權。不改 public origin、Host／Origin allowlist 或 REST／MCP 共用 budget。
+MCP `extract_media` 同樣支援 `/stories/<username>/` 帳號 Story 清單，規則與 [Web 相同](#帳號-story-清單)：
+
+- 群組 `post_url` 為帳號 Stories canonical URL，逐則 filename／token 保持獨立。
+- 最多 20 項，較低的設定仍生效；超量時回傳安全的 `isError`，不含部分 structured content，也不核發 token。
+- Cookie 仍為 operator 共用工作階段，並非 Client 個別授權；不改 public origin、Host／Origin allowlist 或 REST／MCP 共用 budget。
 
 ### 結果、錯誤與排錯
 
@@ -284,11 +352,11 @@ Tool failure 使用 SDK `isError=true`，文字 content 為固定 `{code,message
 | 406 | Client Accept 必須支援 application/json 與 text/event-stream，建議使用官方 SDK Client。 |
 | task-group-not-initialized | 核對 parent lifespan 是否管理 manager；不要只啟動 mounted sub-app。 |
 | Client 取消後仍有工作 | 使用 SDK 預設 Streamable HTTP response 模式；legacy 必須使用同 session 的 active request ID，純 JSON 分支無現代 disconnect cancellation。 |
-| 重啟後媒體／session 失效 | 記憶體狀態不恢復，Client 重新連線並重新分析。 |
+| 重啟後媒體／session 失效 | 見[重啟的影響](#既有部署與停止)；Client 重新連線並重新分析。 |
 
 ### 關閉與 rollback
 
-只要恢復相對 MCP media links，可移除 deployment-owned `SNS_MEDIA_PUBLIC_BASE_URL` 並以原 project／overlays 重新建立 app；不用關閉 MCP。重啟會清除 process-local tokens／sessions，須重新擷取。若回退至不含此功能的版本，沿用下方不可變映像 rollback 流程。
+只要恢復相對 MCP media links，可移除 deployment-owned `SNS_MEDIA_PUBLIC_BASE_URL` 並以原 project／overlays 重新建立 app；不用關閉 MCP。若回退至不含此功能的版本，沿用[升級與 rollback](#升級與-rollback) 的不可變映像流程。
 
 移除 MCP enable override，保留相同 project、其他必要的 Cookie／image overlays，再重新建立 app。例如最小部署：
 
@@ -296,13 +364,175 @@ Tool failure 使用 SDK `isError=true`，文字 content 為固定 `{code,message
 docker compose -f docker-compose.yaml up -d --no-deps app
 ```
 
-或在 deployment-owned override 明確設 `SNS_MEDIA_MCP_ENABLED: "false"`。確認 `/mcp` 回到 404、health／UI／REST 正常；重建會清除 token 與 SDK session。Image rollback 仍依下方不可變 reference 流程，不把另一個 smoke image 的結果套用到實際 candidate。
+或在 deployment-owned override 明確設 `SNS_MEDIA_MCP_ENABLED: "false"`。確認 `/mcp` 回到 404、health／UI／REST 正常。重建會清除 token 與 SDK session（見[重啟的影響](#既有部署與停止)）；image rollback 依[升級與 rollback](#升級與-rollback)，不把另一個 smoke image 的結果套用到實際 candidate。
 
-## 安全不變條件
+## 外部入口
 
-- 不得將 Cookie value、credentials、extractor config、proxy credentials、token、request body 或完整 upstream media URL 放入 environment、command line 或 log。
-- 平台 Cookie 只能透過下方 read-only file mount 提供；服務仍須維持 loopback binding 或受信任 ingress。
-- 維持 Uvicorn `--no-access-log`；application 與 reverse proxy 都不得記錄 token path 或 raw extractor output，也不得為排錯略過 host、DNS、MIME、redirect 或 byte-limit check。
+本服務預設只綁定 loopback。需要從其他裝置存取時，私有入口提供完整 UI／API 並配置驗證；若只需讓外部收件者開啟短效媒體連結，另建只放行媒體路徑的專用入口。
+
+<a id="reverse-proxy-logging"></a>
+### 私有 reverse proxy 與日誌遮蔽
+
+不得記錄 token-bearing application path。請直接使用並檢查 repository 的 `deploy/nginx/sns-media-list.conf`，不要在本文件維護第二份設定：
+
+```bash
+uv run python scripts/check_nginx_config.py
+```
+
+此私有入口必須提供 authentication 或 restrictive network ACL、全站 `access_log off`、媒體路由 `proxy_buffering off`，並清除 forwarded credentials。`/api/media/` 的 `proxy_read_timeout` 必須不短於 `SNS_MEDIA_READ_TIMEOUT_SECONDS`；這是 read idle boundary，不是整檔期限。使用範例中的 Basic Auth 前須建立 deployment-owned `.htpasswd`。若只需公開短效媒體連結，另使用[媒體專用入口](#cloudflare-tunnel-媒體專用入口)。
+
+### Trusted proxy
+
+預設使用 socket peer address，忽略 `Forwarded` 與 `X-Forwarded-For`。只有 service 僅能經受控 proxy 存取時，才能設定：
+
+```yaml
+environment:
+  SNS_MEDIA_TRUSTED_PROXY_CIDRS: '["10.0.0.0/8", "192.168.10.0/24"]'
+```
+
+Proxy 必須覆寫 forwarded client header，不可附加內容；不要信任任意 Internet client 或過大的 public CIDR。
+
+### Cloudflare Tunnel 媒體專用入口
+
+若要讓外部收件者直接開啟 MCP 產生的下載或預覽連結，可另建一個公開 hostname（以下以 `media.example.com` 為例），透過 Cloudflare Named Tunnel 只放行媒體路徑。首頁、擷取 API 和 `/mcp` 繼續走既有私有入口；兩個入口連到同一個 app，才能共用記憶體中的短效 token。
+
+轉送方式有兩種，擇一使用：
+
+| 項目 | 方式 1：Nginx 專用 listener | 方式 2：cloudflared 直接代理 |
+| --- | --- | --- |
+| 路徑篩選 | Nginx 依 HTTP 方法與原始 request URI | `cloudflared` 依 hostname 與路徑 |
+| 不允許的 HTTP 方法 | Nginx 回 `404` | 交給 app 處理，狀態碼可能不同 |
+| 訪客 Cookie、驗證與轉送 header | Nginx 清除後再轉送 | 原樣轉送給 app |
+| 代理日誌 | 範例已停用 access log 並捨棄 error log | 依 Tunnel／Cloudflare 自身設定 |
+| Tunnel 管理方式 | Cloudflare Zero Trust 後台 | 本機 `config.yml` |
+| 額外元件 | 需要 Nginx | 不需要 |
+
+需要上述 Nginx 控制，或私有入口已設定 [Trusted proxy](#trusted-proxy) 時，建議使用方式 1。
+
+#### 兩種方式共用的設定
+
+1. 在 Cloudflare 為媒體 hostname 啟用 HTTPS 轉址；Tunnel 到本機服務的 HTTP 連線只走 loopback。
+2. 在 [Cloudflare Cache Rules](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/#cache-eligibility) 對此 hostname 的 `/api/media/` 設為 **Bypass cache**（Cache eligibility），並確認其他規則不會覆寫此設定。可用下列表達式：
+
+   ```text
+   (http.host eq "media.example.com" and starts_with(http.request.uri.path, "/api/media/"))
+   ```
+
+3. 在自行管理的 `compose.public-origin.yaml` 設定公開 origin（格式規則見[公開媒體 Origin 與 LAN override](#公開媒體-origin-與-lan-override)），沿用原 Compose project、`docker-compose.mcp.yaml` 與既有 Cookie／image overlays 重新建立 app。`SNS_MEDIA_MCP_ALLOWED_HOSTS` 和 `SNS_MEDIA_MCP_ALLOWED_ORIGINS` 繼續依私有 MCP 入口配置。
+
+   ```yaml
+   services:
+     app:
+       environment:
+         SNS_MEDIA_PUBLIC_BASE_URL: "https://media.example.com"
+   ```
+
+媒體 hostname 只放行下列路徑：
+
+| 公開路徑 | 方式 1 允許的方法 | 方式 2 |
+| --- | --- | --- |
+| `/api/media/{token}/download` | `GET`、`HEAD` | 所有方法交給 app 處理 |
+| `/api/media/{token}/preview` | `GET` | 所有方法交給 app 處理 |
+| `/placeholder.svg` | `GET`、`HEAD` | 所有方法交給 app 處理 |
+
+其他路徑一律回 `404`（方式 1 由 Nginx 回應，方式 2 由 ingress 的 `http_status:404` 回應），包含首頁、`/api/extractions`、`/mcp`、`/healthz` 和原始媒體 `/view`。
+
+不需額外登入：持有有效連結的人即可使用或轉寄，token 預設有效 600 秒。REST 與 MCP 共用 token，同用途的有效 REST token 也可在媒體入口使用。若 app 掛載平台 Cookie，只分享可交付給收件者的媒體連結。
+
+兩種方式下，app 都以代理（方式 1 為 Nginx，方式 2 為 `cloudflared`）連入的位址作為公開訪客的 client 身分：方式 1 由 Nginx 清空 `X-Forwarded-For` 等轉送 header；方式 2 的前提是該位址不在 `SNS_MEDIA_TRUSTED_PROXY_CIDRS`（見[方式 2](#方式-2cloudflared-直接代理不使用-nginx) 的說明）。因此所有公開訪客共用同一組 per-client 配額：預設同時最多 2 個下載（`SNS_MEDIA_MAX_DOWNLOADS_PER_CLIENT`）、每 60 秒最多 120 次媒體請求（`SNS_MEDIA_RATE_LIMIT_MEDIA_ATTEMPTS`）；全域同時下載上限（`SNS_MEDIA_MAX_DOWNLOADS`，預設 4）則由所有入口共用。若私有入口與媒體入口從同一位址連入 app，且該位址未列入 `SNS_MEDIA_TRUSTED_PROXY_CIDRS`，私有入口的請求也會算在同一身分；公開訪客大量下載時，operator 可能收到 HTTP 429。
+
+保留 app 的 `--no-access-log`；Cloudflare、Tunnel 和監控中自行配置的紀錄也不可保留或匯出完整 token URL。排錯使用 HTTP 狀態及 app 的安全結構化日誌。
+
+#### 方式 1：Nginx 專用 listener
+
+1. 在 app 主機的 Nginx `http` 區塊內載入 [`deploy/nginx/sns-media-list-public-media.conf`](deploy/nginx/sns-media-list-public-media.conf)。範例使用 `127.0.0.1:8081`，代理到 `127.0.0.1:8000`；若 `SNS_MEDIA_HOST_PORT` 有覆寫，請同步調整 upstream。先檢查範例，再以 `nginx -t` 驗證實際載入的配置後 reload。
+
+   ```bash
+   uv run python scripts/check_nginx_config.py deploy/nginx/sns-media-list-public-media.conf
+   ```
+
+2. 在同一主機執行 `cloudflared`，於 Cloudflare Zero Trust 的 Named Tunnel 新增公開 hostname `media.example.com`，Service URL 設為 `http://127.0.0.1:8081`。`127.0.0.1` 必須與 Nginx 位於同一網路命名空間；只將這個 hostname 指向專用 listener，避免指到 app port 或原私有 Nginx 入口。
+3. 完成[共用設定](#兩種方式共用的設定)。
+
+這個 listener 只放行上表的方法與路徑，其餘回 `404`；轉送前清除訪客的 Cookie、Authorization、Cloudflare Access 與各種轉送 header，並隱藏 app 回應的 `Set-Cookie`。它停用 access log，並捨棄可能含 token 路徑的 Nginx error log。
+
+#### 方式 2：cloudflared 直接代理（不使用 Nginx）
+
+使用[本機管理的 Named Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/local-management/create-local-tunnel/)，由 `cloudflared` 的 `ingress` 依 hostname 和完整路徑決定是否轉送。此例假設 `cloudflared` 與 app 的 published port 共用主機網路，能連到 `127.0.0.1:8000`。app port 維持 loopback，或只允許既有可信網段直連；Tunnel 規則不限制直接連到 app port 的流量。
+
+若還沒有本機管理的 Tunnel，先執行 `cloudflared tunnel login` 和 `cloudflared tunnel create sns-media`。建立 `~/.cloudflared/config.yml`，將 UUID、憑證路徑與網域換成實際值：
+
+```yaml
+tunnel: <TUNNEL-UUID>
+credentials-file: /absolute/path/<TUNNEL-UUID>.json
+ingress:
+  - hostname: media.example.com
+    path: '^/api/media/[A-Za-z0-9_-]+/(download|preview)$'
+    service: http://127.0.0.1:8000
+  - hostname: media.example.com
+    path: '^/placeholder[.]svg$'
+    service: http://127.0.0.1:8000
+  - hostname: media.example.com
+    service: http_status:404
+  - service: http_status:404
+```
+
+合併到已有其他 hostname 的設定時，把上述三條專用 hostname 規則放在任何可能匹配該網域的 wildcard 或通用規則前；保留原設定的全域兜底規則在最後。不要為媒體網域建立轉發所有路徑到 app 的規則。
+
+先驗證規則與匹配結果，再設定 DNS 並啟動 Tunnel。前兩條媒體測試 URL 應匹配 app，`/`、`/mcp` 與原始媒體 `/view` 應匹配該 hostname 的 `http_status:404`。`cloudflared tunnel ingress rule` 只驗證匹配，不會發出實際請求：
+
+```bash
+cloudflared tunnel ingress validate
+cloudflared tunnel ingress rule https://media.example.com/api/media/example-token/download
+cloudflared tunnel ingress rule https://media.example.com/placeholder.svg
+cloudflared tunnel ingress rule https://media.example.com/
+cloudflared tunnel ingress rule https://media.example.com/mcp
+cloudflared tunnel ingress rule https://media.example.com/api/media/example-token/view
+cloudflared tunnel route dns sns-media media.example.com
+cloudflared tunnel run sns-media
+```
+
+最後完成[共用設定](#兩種方式共用的設定)。
+
+這個做法只在 `cloudflared` 篩選 hostname 和路徑；允許路徑上的 HTTP 方法交給 app 處理，也沒有 Nginx 範例的 header 清除與代理日誌設定。需要這些控制時改用方式 1。
+
+`cloudflared` 會將訪客的 Cookie、`CF-Connecting-IP` 與 `X-Forwarded-For` 轉送給 app。媒體路由不讀取 request Cookie，也不會轉送給上游 CDN；app 不使用 `CF-Connecting-IP`。只有在連線位址屬於 `SNS_MEDIA_TRUSTED_PROXY_CIDRS` 時，app 才會採用 `X-Forwarded-For` 的第一個值。Cloudflare 會保留訪客自帶的 `X-Forwarded-For`，再附加實際連線 IP。因此，若信任範圍涵蓋 `cloudflared` 連到 app 的位址，訪客可以自行指定限流身分。使用方式 2 時，信任範圍不可涵蓋該位址；若私有入口需要 trusted proxy，且與 `cloudflared` 從同一位址連入 app，請改用方式 1。
+
+#### 驗收與回退
+
+**驗收（兩種方式相同）：** 從外網請求 `http://media.example.com/placeholder.svg`，應轉址至 HTTPS，不能直接取得內容。從私有 MCP 擷取操作者有權使用的內容，確認新回傳的 URL 使用公開 HTTPS hostname；從外網檢查下載 `HEAD` 回 `204`、`GET` 可取得附件、預覽或 `/placeholder.svg` 可顯示。重複請求同一 token URL，檢查 `CF-Cache-Status` 為 `BYPASS` 或 `DYNAMIC`，再確認到期後不再交付媒體。另驗證公開 hostname 的 `/`、`/mcp`、`/api/extractions` 與 `/api/media/{token}/view` 回 `404`，私有入口仍可使用。方式 1 另確認不允許的方法（例如對 preview 送 `HEAD`）回 `404`。驗收紀錄只保留狀態與結果。
+
+**回退：**
+
+1. 先停止對外公開：方式 1 移除 Zero Trust 後台的公開 hostname；方式 2 移除媒體 hostname 的 DNS 路由與 ingress 規則（共用 Tunnel 的其他 hostname 不必停用）。
+2. 移除 Cache Rule；方式 1 另移除專用 listener。
+3. 移除公開 origin override，以原 project 與其餘 overlays 重新建立 app，MCP 會恢復原先配置的 origin 或相對連結（重建的影響見[既有部署與停止](#既有部署與停止)）。
+
+日後若要開放首頁，另加 hostname 與獨立入口，並在該入口配置所需的驗證，媒體 hostname 不必更改。
+
+<a id="匿名平台限制"></a>
+## 支援範圍與 Story 清單
+
+僅支援 Instagram `/p/`、`/reel/`、精確 `/stories/<username>/<numeric-media-id>/`、帳號當下 `/stories/<username>/` 清單與 X status URL。Story 匿名擷取是 best effort；Stories tray、Highlights、歷史／過期 Story、帳號首頁與裸帳號不支援。配置 Cookie 後只處理明確 URL 及帳號可見內容。本服務不會接受平台 Cookie 或 credentials 由 request 傳入，也不合併 HLS/DASH stream。
+
+### 帳號 Story 清單
+
+**擷取方式**
+
+- 沿用單次受限 subprocess、相同唯讀 Instagram Cookie、CONNECT proxy、總期限與輸出上限；不逐則重新擷取，也不新增重試。
+- 每則身分來自同筆 media_id，而非帳號 reel ID；依來源順序回傳每則一個主要媒體及 `instagram-<story-media-id>-1.*` 檔名。
+
+**數量上限**
+
+- 預設及最高 20 則，較低的 `SNS_MEDIA_MEDIA_LIMIT` 仍生效。不同 Story 候選在可用性篩選及 token 核發前計數，重複畫質只計一則。
+- 超量為 422／`extraction_limit_exceeded`，整次拒絕且無新 token；不截斷、不自動拆批，請改貼單則連結。不因清單提高 timeout、輸出大小或其他資源 budget。
+
+**空結果與錯誤**
+
+- 合法空清單回 `story_unavailable`／404，不推斷沒有發布、已過期或不可見的唯一原因；全部不可下載維持 `no_media`。
+- 第一筆 DataJob error 的分類與來源分離不變，不回傳部分成功清單；Cookie 已配置不代表 session 有效。
+
+**選用 smoke：** 只使用 owner-controlled、當下有效且有權保存的內容，在 Web 貼上帳號 Stories URL，確認一個群組、來源順序、各自檔名與初始未選取；再勾選圖片／影片下載，並依[資料夾下載與手機驗收](#資料夾下載與手機驗收)核對實際保存結果。清單與精確 Story live smoke 都是選用項目，不作 CI／release gate；不要將真實 URL、Cookie、token 或 raw output 寫入紀錄。
 
 ## 批次、下載與 timeout
 
@@ -350,11 +580,17 @@ batch UI 不會改變 `SNS_MEDIA_MAX_EXTRACTIONS`；最多五個 URL 由瀏覽�
 
 非零或不足檔頭的片段可能額外取得一次同來源開頭，最多讀 512 bytes 後關閉。Probe 與實際片段共用一個媒體 lease、累計 `max_download_bytes` 與完整 `media_response_timeout_seconds`，不重試、不續傳、不保存完整檔案。每次檢視 GET／seek 都重新計入原有媒體 window 與全域／client 併發上限，可能與下載競爭而回 429；不因此提高設定。
 
-`/view` 使用完整 response deadline，attachment 仍只使用 connect／read idle timeout 與大小上限。關閉或切換時應取消受控載入；伺服器觀察 disconnect 後清理來源並釋放 slot，不能宣稱瀏覽器在同一瞬間已停止所有網路 bytes。`/view` token path 必須遮蔽，維持 Uvicorn `--no-access-log` 與 Nginx `/api/media/` 的 access log／buffering 保護；檢視成功不記為 attachment 已下載或已保存。原始碼變更不會更新現行映像，建置與部署仍須另行授權。
+`/view` 使用完整 response deadline，attachment 仍只使用 connect／read idle timeout 與大小上限。關閉或切換時應取消受控載入；伺服器觀察 disconnect 後清理來源並釋放 slot，不能宣稱瀏覽器在同一瞬間已停止所有網路 bytes。`/view` token path 必須遮蔽，維持 Uvicorn `--no-access-log` 與 Nginx `/api/media/` 的 access log／buffering 保護；檢視成功不記為 attachment 已下載或已保存。
+
+## 預覽與縮圖
+
+優先使用可信 CDN raster，缺少時顯示 `/placeholder.svg`。Generated preview 預設關閉；candidate 通過 decoder vulnerability policy 或具有效的 narrow risk acceptance 後，才可設定 `SNS_MEDIA_GENERATED_PREVIEWS_ENABLED=true`。
+
+啟用後以受限 FFmpeg 按需產生 JPEG，只存於 process-local bounded cache，最長不超過 token TTL。輸入上限 32 MB、輸出 1 MB、時間 10 秒、併發 1；FFmpeg 不得自行連線、讀取 Cookie 或寫入持久媒體。
 
 ## 安全下載診斷
 
-Application logger 預設以 INFO 將每筆事件寫成一行 JSON 至 stderr，Docker 可直接收集；不需開啟 debug 或 access log。沿用[擷取診斷的日誌查詢](#instagram-story-extraction-diagnostics)，以 `request_id` 串接事件。
+Application logger 預設以 INFO 將每筆事件寫成一行 JSON 至 stderr，Docker 可直接收集；不需開啟 debug 或 access log。沿用[擷取診斷的日誌查詢](#instagram-story-擷取診斷)，以 `request_id` 串接事件。
 
 下載事件為 `media_download_started`，以及唯一的 `media_download_completed`、`media_download_failed` 或 `media_download_aborted` terminal event。X 與 Instagram 漸進式影片符合條件時另有 `media_download_resume_attempted`、`media_download_resume_succeeded` 或 `media_download_resume_failed`，`resume_attempt` 固定為 1。Instagram 範圍包含一般貼文、Reel 與精確單則 Story 的影片；瀏覽器本身可能重新發出 GET，每次 GET 都有不同 request ID。
 
@@ -371,7 +607,7 @@ Application logger 預設以 INFO 將每筆事件寫成一行 JSON 至 stderr，
 | `upstream_validation` | 狀態、MIME、媒體內容或 resume response 等驗證失敗。 |
 | `unexpected_upstream_failure` | 未落入上述分類的讀取、送出或 cleanup 錯誤；不輸出 raw exception。 |
 
-`started` 不保證 headers 已送出；`bytes_streamed` 不是瀏覽器落盤 bytes。`completed` 僅在最後 body 與 cleanup 均成功後記錄；cleanup 失敗仍記為 failed，但不能撤回已送出的資料。
+`started` 不保證 headers 已送出；`completed` 與 `bytes_streamed` 都不代表瀏覽器落盤，UI 的「已開始下載」也不等於完成保存。`completed` 僅在最後 body 與 cleanup 均成功後記錄；cleanup 失敗仍記為 failed，但不能撤回已送出的資料。
 
 Headers 已送出但 body 未完成時，`StreamAborted: Media stream aborted.` 會中止連線，不補送成功結尾或第二份 error response。這類安全 traceback 表示傳輸中止，根因仍須看 terminal event。
 
@@ -382,96 +618,8 @@ Headers 已送出但 body 未完成時，`StreamAborted: Media stream aborted.` 
 3. 成功時核對本機檔名、大小與可讀性；失敗時比對 `reason_code` 與瀏覽器結果。缺少 terminal event 時查程序終止或日誌收集，不假定成功。
 4. 若直連正常而 ingress 失敗，檢查 `proxy_buffering off`、idle timeout 與連線中止；內容失效則記錄「無法重現」。
 
-## 平台 Cookie 驗證
-
-平台 Cookie 是 bearer credential。任何服務使用者都可能間接使用 operator Instagram 帳號，讀取其可見的私人、Close Friends 或受眾限定 Story；服務沒有 per-user authorization，只適合可信網路與低權限專用帳號。
-
-將 Netscape `cookies.txt` 放在受限目錄，確認 container UID 10001 可讀，再使用對應 override：
-
-```bash
-# Instagram
-SNS_MEDIA_INSTAGRAM_COOKIE_HOST_FILE=/srv/secrets/instagram.cookies.txt \
-  docker compose -f docker-compose.yaml -f docker-compose.instagram-auth.yaml up -d --build
-
-# X
-SNS_MEDIA_X_COOKIE_HOST_FILE=/srv/secrets/x.cookies.txt \
-  docker compose -f docker-compose.yaml -f docker-compose.x-auth.yaml up -d --build
-```
-
-部署前可將 `up -d --build` 改成 `config --quiet` 驗證 Compose。Override 只掛載 read-only file，並停用 Cookie 更新；不使用 override 即為匿名模式。
-
-同時啟用兩平台時合併兩份 overlays，並在後續指令保留相同路徑與組合；需要 MCP 時再加 `-f docker-compose.mcp.yaml`：
-
-```bash
-export SNS_MEDIA_INSTAGRAM_COOKIE_HOST_FILE=/srv/secrets/instagram.cookies.txt
-export SNS_MEDIA_X_COOKIE_HOST_FILE=/srv/secrets/x.cookies.txt
-docker compose -f docker-compose.yaml \
-  -f docker-compose.instagram-auth.yaml -f docker-compose.x-auth.yaml config --quiet
-docker compose -f docker-compose.yaml \
-  -f docker-compose.instagram-auth.yaml -f docker-compose.x-auth.yaml up -d --build
-```
-
-輪替時撤銷舊 session。Application 不快取 Cookie：保留 inode 覆寫 host file 後，新的 extractor process 會重新讀取；若用 rename 更換 inode，以原部署設定重新建立 container，確保掛載新檔。進行中的 process 不會熱重載。
-
-短效 token 不含 Cookie；Cookie 輪替不會自動撤銷已發出的 token，須等待 TTL 到期或重新啟動 service。CDN preview／download 不會攜帶 Cookie，需要 session 的 CDN 會 fail closed；兩平台共用 UID，並非 per-platform sandbox。
-
-回復匿名模式：以原 project 和全部使用中的 overlays 執行 `docker compose down`，再以相同 project、不含 auth overlays 的設定啟動；同時撤銷平台 session。舊 token 與記憶體狀態不會恢復。
-
-## 升級與 rollback
-
-1. 核對 source、lockfile 與目前 image 身分，保存可回復的 image ID／digest；可變 tag 不是不可變版本。
-2. 依[自動化檢查](#自動化檢查)執行 contract 與隔離 smoke。使用唯一 tag 建置 candidate image，對該 candidate 核對 gallery-dl／FFmpeg runtime、`/healthz`、container limits 及 security gate；另一個 smoke image 通過不能代替 candidate 驗證。
-3. Gate 通過後，在 deployment override 將 `image:` 指向已驗證的不可變映像 reference，再以原 project 與完整 overlays 執行 `docker compose up -d --no-deps app`。Live 平台檢查依[人工驗證](#owner-controlled-manual-smoke-tests)，不作為 CI／release gate。
-4. Rollback：將 `image:` 恢復為先前的不可變 reference，再執行相同啟動命令。若需從 source 重建，須連同 lockfile 與映像 pin 核對，不能假設重建等同原 image。
-
-每次替換或重新啟動 container 都會清除記憶體 token／狀態，使用者須重新分析貼文。部署紀錄保存 source、image ID／digest、gate 結果與 rollback reference，不把單次版本紀錄寫入通用指南。
-
-### Alpine runtime 修補與版本核對
-
-目前 runtime 沿用 Dockerfile 的 Python base immutable digest 與 Alpine 3.24 repository，僅以精確 APK pins 安裝修補：`brotli-libs=1.2.1-r0`、`krb5-libs=1.22.3-r0`、`libexpat=2.10.0-r0`、`libx11=1.8.14-r0`、`musl=1.2.6-r3`、`musl-utils=1.2.6-r3`、`zlib=1.4-r0`；FFmpeg `8.1.3-r0` 與既有 PCRE2 pin 亦由 Dockerfile 控制。Python lock、UV digest 及 hardening 不因此改變；不使用一般 `apk upgrade`、edge repository、漏洞忽略或新增例外取代修復。精確版本不可取得或相依衝突時停止建置，不自動切換 release 或放寬版本。
-
-每個修補後 candidate 均須核對實際 APK inventory、`ffmpeg -version`、gallery-dl runtime、health 與容器限制，並對其 image ID／digest 重跑 security gate、container smoke、受限縮圖與媒體交付回歸；不得沿用修補前的掃描結果或其他 smoke image 作為該 candidate 通過的證據。FFmpeg notice 與 smoke 的版本檢查須同步維護，generated preview 仍預設關閉。
-
-正式替換仍需另外授權，沿用實際 Compose project／完整 overlays。Rollback 只指向部署紀錄中先前已驗證的不可變映像；已知安全 gate 失敗的候選不可冒充合格 rollback。一次建置成功或相容性測試通過不等於安全 gate 已通過。
-
-## 預覽與縮圖
-
-優先使用可信 CDN raster，缺少時顯示 `/placeholder.svg`。Generated preview 預設關閉；candidate 通過 decoder vulnerability policy 或具有效的 narrow risk acceptance 後，才可設定 `SNS_MEDIA_GENERATED_PREVIEWS_ENABLED=true`。
-
-啟用後以受限 FFmpeg 按需產生 JPEG，只存於 process-local bounded cache，最長不超過 token TTL。輸入上限 32 MB、輸出 1 MB、時間 10 秒、併發 1；FFmpeg 不得自行連線、讀取 Cookie 或寫入持久媒體。
-
-## Reverse proxy logging
-
-不得記錄 token-bearing application path。請直接使用並檢查 repository 的 `deploy/nginx/sns-media-list.conf`，不要在本文件維護第二份設定：
-
-```bash
-uv run python scripts/check_nginx_config.py
-```
-
-部署設定必須提供 authentication 或 restrictive network ACL、全站 `access_log off`、媒體路由 `proxy_buffering off`，並清除 forwarded credentials。`/api/media/` 的 `proxy_read_timeout` 必須不短於 `SNS_MEDIA_READ_TIMEOUT_SECONDS`；這是 read idle boundary，不是整檔期限。啟用前須建立 deployment-owned `.htpasswd`。
-
-## Trusted proxy
-
-預設使用 socket peer address，忽略 `Forwarded` 與 `X-Forwarded-For`。只有 service 僅能經受控 proxy 存取時，才能設定：
-
-```yaml
-environment:
-  SNS_MEDIA_TRUSTED_PROXY_CIDRS: '["10.0.0.0/8", "192.168.10.0/24"]'
-```
-
-Proxy 必須覆寫 forwarded client header，不可附加內容；不要信任任意 Internet client 或過大的 public CIDR。
-
-## 匿名平台限制
-
-僅支援 Instagram `/p/`、`/reel/`、精確 `/stories/<username>/<numeric-media-id>/`、帳號當下 `/stories/<username>/` 清單與 X status URL。Story 匿名擷取是 best effort；Stories tray、Highlights、歷史／過期 Story、帳號首頁與裸帳號不支援。配置 Cookie 後只處理明確 URL 及帳號可見內容。本服務不會接受平台 Cookie 或 credentials 由 request 傳入，也不合併 HLS/DASH stream。
-
-清單沿用單次受限 subprocess、相同唯讀 Instagram Cookie、CONNECT proxy、總期限與輸出上限，不逐則重新擷取、不新增重試。每則身分來自同筆 media_id，而非帳號 reel ID；依來源順序回傳每則一個主要媒體及 `instagram-<story-media-id>-1.*` 檔名。合法空清單回 `story_unavailable`／404，不推斷沒有發布、已過期或不可見的唯一原因；全部不可下載維持 `no_media`。第一筆 DataJob error 的分類與來源分離不變，不回傳部分成功清單；Cookie 已配置不代表 session 有效。
-
-清單預設及最高 20 則，較低的 `SNS_MEDIA_MEDIA_LIMIT` 仍生效。不同 Story 候選在可用性篩選及 token 核發前計數，重複畫質只計一則；超量為 422／`extraction_limit_exceeded`，整次拒絕且無新 token，不截斷、不自動拆批，請改貼單則連結。不提高 timeout、輸出大小或其他資源 budget。
-
-選用帳號清單 smoke：只使用 owner-controlled、當下有效且有權保存的內容，在 Web 貼上帳號 Stories URL，確認一個群組、來源順序、各自檔名與初始未選取；再勾選圖片／影片下載。原生「已開始下載」僅證明已交給瀏覽器，須另核對實際檔案大小／內容；資料夾路徑須等每檔 writable close 後才計為已儲存。自動化 picker／writable 使用替身，其通過不代表手機 Edge／Firefox 真機授權介面已驗證。清單與精確 Story live smoke 都是選用項目，不作 CI／release gate；不要將真實 URL、Cookie、token 或 raw output 寫入紀錄。
-
-## Instagram Story Extraction Diagnostics
+<a id="instagram-story-extraction-diagnostics"></a>
+## Instagram Story 擷取診斷
 
 進入 extraction route 的失敗以唯一 `extraction_failed` 事件記錄。`reason_code` 對應公開錯誤，`failure_stage` 與下列 diagnostic 欄位僅供 server-side 排錯，不加入 API body、headers、OpenAPI 或前端。配置 Cookie 本身不表示 session 已驗證有效。
 
@@ -485,7 +633,7 @@ docker compose logs --no-log-prefix --since 10m app
 
 | `reason_code` | HTTP | 說明與處置 |
 | --- | ---: | --- |
-| `story_auth_required` | 403 | 未配置 Cookie 的 Story 要求登入或回報 HTTP 401/403；依[Cookie 設定](#平台-cookie-驗證)提供唯讀 session。 |
+| `story_auth_required` | 403 | 未配置 Cookie 的 Story 要求登入或回報 HTTP 401/403；依[Cookie 設定](#平台-cookie-掛載輪替與撤銷)提供唯讀 session。 |
 | `platform_authentication_failed` | 503 | configured Story 回報 `AuthRequired`／`AuthenticationError` 或明確 `invalid/expired` session、login、challenge；檢查掛載及帳號狀態，不保證 Cookie 已過期。 |
 | `story_unavailable` | 404 | `NotFoundError`／HTTP 404 或過期、刪除、private／不可見證據；系統不細分實際原因，請核對精確 URL 與帳號可見性。 |
 | `upstream_rate_limited` | 429 | 降低請求頻率並等待平台解除限制。 |
@@ -506,7 +654,7 @@ Stage 不改變公開錯誤；未提供時省略，無效值正規化為 `unknow
 | `extractor_timeout` | 總期限到期；查 DNS、network 與 CONNECT proxy。 |
 | `extractor_output_limit` | stdout 超限；查 DataJob 大小，不放寬限制。 |
 | `extractor_io` | Pipe／communicate I/O failure；查程序資源與 cleanup。 |
-| `extractor_process_unclassified` | Stderr 或 DataJob error 無法細分；可包含零退出的 `HttpError`，依[相容性流程](#instagram-extractor-compatibility)排查。 |
+| `extractor_process_unclassified` | Stderr 或 DataJob error 無法細分；可包含零退出的 `HttpError`，依[相容性流程](#instagram-extractor-相容性排查)排查。 |
 | `extractor_invalid_output` | UTF-8／JSON／schema 無效，含零 bytes／純空白；執行 `uv run python scripts/verify_gallery_contract.py`。 |
 | `extractor_empty_output` | 成功退出且為 literal `[]`；Story 回傳 `story_unavailable`，其他目標回傳 `extraction_failed`。 |
 | `extractor_no_media` | 只有 directory／queue events；與 normalizer 過濾後、不帶 stage 的 `no_media` 不同。 |
@@ -534,14 +682,14 @@ Stage 不改變公開錯誤；未提供時省略，無效值正規化為 `unknow
 {"event":"extraction_failed","request_id":"0123456789abcdef0123456789abcdef","platform":"instagram","outcome":"failed","duration_ms":12.5,"reason_code":"extraction_failed","failure_stage":"extractor_process_unclassified","extractor_diagnostic_source":"datajob_error","extractor_error_type":"http_error","extractor_exit_code":0,"extractor_http_statuses":[500]}
 ```
 
-## Instagram Extractor Compatibility
+<a id="instagram-extractor-compatibility"></a>
+## Instagram extractor 相容性排查
 
 零退出的 DataJob error 仍可能是擷取失敗。依序排查，不先重建運作中的服務：
 
-1. **核對 source pin 與 runtime。** 版本以 `pyproject.toml`／`uv.lock`、映像 pin 以 `Dockerfile` 為準。遇到 `service app is not running`，先用 Compose labels 找到真正的 project／service，再查容器與映像身分；以下 `<…>` 須換成實際值：
+1. **核對 source pin 與 runtime。** 版本以 `pyproject.toml`／`uv.lock`、映像 pin 以 `Dockerfile` 為準。遇到 `service app is not running`，先依[既有部署與停止](#既有部署與停止)用 Compose labels 找到真正的 project／service 與容器，再查 source 與映像身分；以下 `<…>` 須換成實際值：
 
    ```bash
-   docker ps --filter label=com.docker.compose.service=app --format '{{.ID}} {{.Names}} {{.Image}} {{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.service"}}'
    git rev-parse HEAD
    git status --short
    docker inspect --format '{{.Id}} {{.Image}} {{.Config.Image}}' '<container>'
@@ -551,7 +699,7 @@ Stage 不改變公開錯誤；未提供時省略，無效值正規化為 `unknow
    ```
 
 2. **驗證 contract。** 執行 `uv run python scripts/verify_gallery_contract.py`，核對已安裝套件、`--resolve-json`、離線 DataJob 格式及 adapter；不使用真實 Cookie 作 fixture。
-3. **核對 Instagram Story 相容性。** 在 pinned `gallery-dl` 1.32.20 中，精確 Story 使用套件預設 video mode，不強制 `extractor.instagram.videos=merged`；Instagram Post／Reel 繼續使用 merged。`user-strategy` 已在 1.32.17 移除，精確 Story 的帳號解析改為個人頁 `profile_id` 加 `PolarisProfilePageContentQuery` GraphQL。若 Story URL event 是 `ytdl:` pseudo URL，adapter 僅在 validated Instagram Story context 中，將同一 URL media record 的 top-level 非空 `video_url` 作為 source 候選，再交由既有驗證流程處理。
+3. **核對 Instagram Story 相容性。** 以下說明適用目前 pinned `gallery-dl`（實際版本以 `pyproject.toml` 為準）；升級時須依 release notes 確認仍成立。精確 Story 使用套件預設 video mode，不強制 `extractor.instagram.videos=merged`；Instagram Post／Reel 繼續使用 merged。上游已移除 `user-strategy`，精確 Story 的帳號解析改為個人頁 `profile_id` 加 `PolarisProfilePageContentQuery` GraphQL。若 Story URL event 是 `ytdl:` pseudo URL，adapter 僅在 validated Instagram Story context 中，將同一 URL media record 的 top-level 非空 `video_url` 作為 source 候選，再交由既有驗證流程處理。
 4. **維持來源安全邊界。** `video_url` 搬移只是候選轉換，不是安全授權：既有 HTTPS URL 形狀檢查與 downstream host／port／DNS A／AAAA／IP／redirect／MIME／byte-limit 政策都必須通過。missing／unsafe source fail closed；不 unwrap `ytdl:`、不向其他 record／directory／queue／nested metadata 借 URL，也不新增 generic downloader 或 retry。
 5. **查官方 release notes。** 比對觀察到的行為與候選版本修正，再決定是否升級，不以版本更新本身宣稱修復。
 6. **驗證 candidate image。** 依[升級與 rollback](#升級與-rollback)及[自動化檢查](#自動化檢查)完成隔離驗證與 gate。
@@ -561,7 +709,7 @@ Stage 不改變公開錯誤；未提供時省略，無效值正規化為 `unknow
 
 ### Story GraphQL 靜態資源與 CONNECT proxy
 
-精確 Story 的帳號解析由 pinned gallery-dl 執行：先請求目標帳號的個人頁，從 `profile_id` 取得帳號 ID，再以 `PolarisProfilePageContentQuery` GraphQL 取得帳號資料。這是同一次受限 subprocess 內的解析，不是第二次擷取，也不加入匿名 preflight；若個人頁缺少 `profile_id` 或 GraphQL 失敗，套件回報固定 `NotFoundError("user")`，服務依 user-not-found 規則回 502。仍受既有總期限、HTTP timeout、retries=0、唯讀 Cookie 與 CONNECT proxy 政策限制。Post／Reel／X 不套用 Story 專用流程；`user-strategy` 已於 1.32.17 移除，不得再加回 command。個人頁或 GraphQL 也可能受平台、session 或限流影響，不能以流程存在本身證明恢復。
+精確 Story 的帳號解析由 pinned gallery-dl 執行：先請求目標帳號的個人頁，從 `profile_id` 取得帳號 ID，再以 `PolarisProfilePageContentQuery` GraphQL 取得帳號資料。這是同一次受限 subprocess 內的解析，不是第二次擷取，也不加入匿名 preflight；若個人頁缺少 `profile_id` 或 GraphQL 失敗，套件回報固定 `NotFoundError("user")`，服務依 user-not-found 規則回 502。仍受既有總期限、HTTP timeout、retries=0、唯讀 Cookie 與 CONNECT proxy 政策限制。Post／Reel／X 不套用 Story 專用流程；`user-strategy` 已由上游移除，不得再加回 command。個人頁或 GraphQL 也可能受平台、session 或限流影響，不能以流程存在本身證明恢復。
 
 Pinned gallery-dl 的 Story 流程會先取得使用者資訊與頁面，再從 `static.cdninstagram.com` 讀取靜態 JavaScript，以尋找 GraphQL `doc_id`。Extractor 的精確 host 白名單包含此單一網域；不授權整個 `*.cdninstagram.com`，仍須通過 HTTPS CONNECT、443 port、完整 DNS A／AAAA 公開 IP 檢查與目的地 pinning。此授權用於擷取期間的靜態資源，不改變 preview／download 的媒體政策或 Cookie 邊界。
 
@@ -573,14 +721,14 @@ Cookie 檔案存在、同步、格式／權限檢查通過、瀏覽器可見或�
 
 Story 帳號解析的離線證據見 `tests/unit/test_gallery_dl_contract.py`；`tests/integration/test_download_server.py::test_pinned_story_user_resolution_downloads_exact_media_over_real_http` 將真實套件帳號解析與 DataJob 接到 runner、單則正規化、token 及本機 HTTP 完整／中斷下載，但平台回應與 CDN bytes 都是合成資料。報告須分列合成路徑、指定 candidate image 的 gate、有效授權 Story 實測；無合法有效 live 案例時記錄「實際恢復未確認」，不把 fixture 通過當成原 Story 已恢復。
 
-Live 驗收沿用下方受保護檔案輸入與敏感資料排除規則。核對單一主要媒體、正確檔名、實際完整下載與清理；generated preview 關閉且沒有 poster 時，placeholder 是正常預覽結果，不要求新增縮圖服務。UI「已開始下載」不等於完成保存，服務的 completed／bytes_streamed 也不代表瀏覽器落盤。不要保存真實 URL、帳號、Story ID、Cookie、token 或 raw output 以證明成功。
+Live 驗收沿用下方受保護檔案輸入與敏感資料排除規則。核對單一主要媒體、正確檔名、實際完整下載與清理；generated preview 關閉且沒有 poster 時，placeholder 是正常預覽結果，不要求新增縮圖服務。下載是否真正保存依[安全下載診斷](#安全下載診斷)與[資料夾下載與手機驗收](#資料夾下載與手機驗收)判讀。不要保存真實 URL、帳號、Story ID、Cookie、token 或 raw output 以證明成功。
 
 ## 故障排除
 
 | 症狀 | 處置 |
 | --- | --- |
 | Service unhealthy／程序無法啟動 | 查實際容器日誌、`/healthz` 與 executable；先核對 image 身分再決定重建。 |
-| 擷取失敗／`post_unavailable` | 核對 URL 與平台可見性；Story 依[診斷表](#instagram-story-extraction-diagnostics)。 |
+| 擷取失敗／`post_unavailable` | 核對 URL 與平台可見性；Story 依[診斷表](#instagram-story-擷取診斷)。 |
 | `local_rate_limited` | 依 `Retry-After` 等待 slot／限流窗口；勿直接提高併發。 |
 | `token_not_found`／`token_expired` | 重新分析；token 可能到期或隨程序重啟清除。 |
 | `capacity_exceeded` | 等待 token 到期；提高容量前審查 memory limit。 |
@@ -588,6 +736,23 @@ Live 驗收沿用下方受保護檔案輸入與敏感資料排除規則。核對
 | 預覽 fallback | 查 CDN poster、generated preview 設定及 FFmpeg；見[預覽與縮圖](#預覽與縮圖)。 |
 
 每次 extraction 只嘗試一次，不會 anonymous retry；公開 response 不暴露 operator session 細節。
+
+## 升級與 rollback
+
+1. 核對 source、lockfile 與目前 image 身分，保存可回復的 image ID／digest；可變 tag 不是不可變版本。
+2. 依[自動化檢查](#自動化檢查)執行 contract 與隔離 smoke。使用唯一 tag 建置 candidate image，對該 candidate 核對 gallery-dl／FFmpeg runtime、`/healthz`、container limits 及 security gate；另一個 smoke image 通過不能代替 candidate 驗證。
+3. Gate 通過後，在 deployment override 將 `image:` 指向已驗證的不可變映像 reference，再以原 project 與完整 overlays 執行 `docker compose up -d --no-deps app`。Live 平台檢查依[人工 smoke 驗證](#人工-smoke-驗證)，不作為 CI／release gate。
+4. Rollback：將 `image:` 恢復為先前的不可變 reference，再執行相同啟動命令。若需從 source 重建，須連同 lockfile 與映像 pin 核對，不能假設重建等同原 image。
+
+替換映像同樣適用[重啟的影響](#既有部署與停止)。部署紀錄保存 source、image ID／digest、gate 結果與 rollback reference，不把單次版本紀錄寫入通用指南。
+
+### Alpine runtime 修補與版本核對
+
+目前 runtime 沿用 Dockerfile 的 Python base immutable digest 與 Alpine 3.24 repository，僅以精確 APK pins 安裝修補：`brotli-libs=1.2.1-r0`、`krb5-libs=1.22.3-r0`、`libexpat=2.10.0-r0`、`libx11=1.8.14-r0`、`musl=1.2.6-r3`、`musl-utils=1.2.6-r3`、`zlib=1.4-r0`；FFmpeg `8.1.3-r0` 與既有 PCRE2 pin 亦由 Dockerfile 控制。Python lock、UV digest 及 hardening 不因此改變；不使用一般 `apk upgrade`、edge repository、漏洞忽略或新增例外取代修復。精確版本不可取得或相依衝突時停止建置，不自動切換 release 或放寬版本。
+
+每個修補後 candidate 均須核對實際 APK inventory、`ffmpeg -version`、gallery-dl runtime、health 與容器限制，並對其 image ID／digest 重跑 security gate、container smoke、受限縮圖與媒體交付回歸；不得沿用修補前的掃描結果或其他 smoke image 作為該 candidate 通過的證據。FFmpeg notice 與 smoke 的版本檢查須同步維護，generated preview 仍預設關閉。
+
+正式替換沿用實際 Compose project／完整 overlays。Rollback 只指向部署紀錄中先前已驗證的不可變映像；已知安全 gate 失敗的候選不可冒充合格 rollback。一次建置成功或相容性測試通過不等於安全 gate 已通過。
 
 ## 自動化檢查
 
@@ -612,7 +777,8 @@ uv run python scripts/security_gate.py --image '<candidate-image>'
 uv run pytest -q tests/test_readme.py tests/test_operations_docs.py tests/test_manual_smoke.py tests/test_mcp_smoke.py
 ```
 
-## Owner-controlled manual smoke tests
+<a id="owner-controlled-manual-smoke-tests"></a>
+## 人工 smoke 驗證
 
 只使用 owner-controlled 公開貼文，或配置帳號可見且有權測試的內容；這是部署特定人工檢查，不是 CI／release gate。工具要求六種一般貼文案例；Story 為選用。
 
@@ -680,4 +846,4 @@ owner-controlled Story URL 須當下有效，通常約 24 小時內失效。不�
 4. 檢查鍵盤 Tab 不移到背景、關閉回有效入口、影片原生左右鍵不切換項目。以有效／過期參照分別確認一般安全錯誤及明確的群組重新分析；新結果清空舊選取，其他群組不變。
 5. 分別記錄實際使用的 Chromium、Firefox、WebKit／Safari 與真機結果。Codec 不可解碼、CDN 拒絕正確 Range、完整 deadline 或 429 都不是 token 過期證據；保留原下載途徑，不為 smoke 放寬安全限制。
 
-人工檢查仍不得保存來源 URL、token、Cookie、upstream URL、含敏感畫面的 screenshot 或 raw response；不因本機測試通過而宣稱原平台／所有手機已驗收。建置映像、更新部署及真實平台 smoke 必須另行確認範圍。
+人工檢查仍不得保存來源 URL、token、Cookie、upstream URL、含敏感畫面的 screenshot 或 raw response；不因本機測試通過而宣稱原平台／所有手機已驗收。

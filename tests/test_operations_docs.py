@@ -8,6 +8,51 @@ import pytest
 PROJECT_ROOT = Path(__file__).parents[1]
 
 
+def _github_heading_anchors(markdown: str) -> set[str]:
+    """依 GitHub 規則產生標題錨點；略過 code fence，避免把註解行誤當標題。"""
+    anchors: set[str] = set()
+    counts: dict[str, int] = {}
+    in_fence = False
+    for line in markdown.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        match = None if in_fence else re.match(r"^#{1,6}[ \t]+(.+?)[ \t]*$", line)
+        if match is None:
+            continue
+        slug = re.sub(r"[^\w\- ]", "", match.group(1).lower()).replace(" ", "-")
+        seen = counts.get(slug, 0)
+        counts[slug] = seen + 1
+        anchors.add(slug if seen == 0 else f"{slug}-{seen}")
+    return anchors
+
+
+LEGACY_OPERATIONS_ANCHORS = (
+    "mcp-deployment",
+    "平台-cookie-驗證",
+    "reverse-proxyhostorigin-與驗證",
+    "reverse-proxy-logging",
+    "匿名平台限制",
+    "instagram-story-extraction-diagnostics",
+    "instagram-extractor-compatibility",
+    "owner-controlled-manual-smoke-tests",
+)
+
+
+def test_operations_anchor_links_resolve() -> None:
+    """章節搬移或改名後，內部、README／AGENTS 連結與改名前的外部錨點都必須可解析。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    anchors = _github_heading_anchors(guide) | set(re.findall(r'<a id="([^"]+)"></a>', guide))
+    assert set(LEGACY_OPERATIONS_ANCHORS) <= anchors
+    references = re.findall(r"\]\(#([^)]+)\)", guide)
+    for name in ("README.md", "AGENTS.md"):
+        text = (PROJECT_ROOT / name).read_text(encoding="utf-8")
+        references += re.findall(r"OPERATIONS\.md#([^)\s]+)", text)
+    assert references
+    missing = sorted({anchor for anchor in references if anchor not in anchors})
+    assert missing == []
+
+
 def test_operations_documents_bookmarklet_limits() -> None:
     """僅檢查書籤驗收章節，確認其保留合成證據與實際部署的限制。"""
     guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
@@ -108,20 +153,22 @@ def test_alpine_runtime_remediation_documents_exact_build_and_revalidation() -> 
 
 
 def test_story_user_resolution_guidance_matches_production_command() -> None:
-    """確認指定版本的 Story 解析說明與正式命令一致，且保留單次擷取限制。"""
+    """確認 Story 解析說明與正式命令一致、不寫死套件版本，且保留單次擷取限制。"""
     from sns_media_list.extractor.gallery_dl import build_gallery_command
 
     guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
-    section = guide.partition("## Instagram Extractor Compatibility")[2].partition("\n## ")[0]
+    section = guide.partition("## Instagram extractor 相容性排查")[2].partition("\n## ")[0]
     command = build_gallery_command(
         "https://www.instagram.com/stories/example.user/1234567890/",
         target_kind="story",
         proxy_url="http://127.0.0.1:8765",
     )
     assert not any("user-strategy" in arg for arg in command)
-    assert "1.32.20" in section
+    assert "pinned `gallery-dl`" in section
+    assert "`pyproject.toml`" in section
+    assert re.search(r"\d+\.\d+\.\d+", section) is None
     assert "extractor.instagram.user-strategy" not in section
-    assert "已於 1.32.17 移除" in section
+    assert "已由上游移除" in section
     assert "profile_id" in section
     assert "PolarisProfilePageContentQuery" in section
     assert "不是第二次擷取" in section
@@ -151,7 +198,7 @@ def test_story_recovery_evidence_keeps_synthetic_and_live_results_separate() -> 
 def test_operations_documents_mcp_settings_and_real_override_rollback() -> None:
     """所有 MCP 設定、allowlist、POST budget 與可用 rollback 都有操作說明。"""
     guide = (PROJECT_ROOT / "OPERATIONS.md").read_text()
-    section = guide.partition("## MCP deployment")[2].partition("\n## ")[0]
+    section = guide.partition("## MCP 部署")[2].partition("\n## ")[0]
     for text in (
         "SNS_MEDIA_MCP_ENABLED",
         "SNS_MEDIA_MCP_MAX_REQUEST_BODY_BYTES",
@@ -191,12 +238,12 @@ def test_operations_guide_preserves_translated_safety_and_commands() -> None:
         "# SNS Media List 操作指南",
         "## 部署",
         "## 升級與 rollback",
-        "## Reverse proxy logging",
-        "## Trusted proxy",
-        "## 匿名平台限制",
+        "### 私有 reverse proxy 與日誌遮蔽",
+        "### Trusted proxy",
+        "## 支援範圍與 Story 清單",
         "## 故障排除",
         "## 自動化檢查",
-        "## Owner-controlled manual smoke tests",
+        "## 人工 smoke 驗證",
         "docker compose build --pull",
         "127.0.0.1:${SNS_MEDIA_HOST_PORT:-8000}:8000",
         "SNS_MEDIA_EXTRACTION_BODY_LIMIT_BYTES",
@@ -221,8 +268,8 @@ def test_operations_guide_preserves_translated_safety_and_commands() -> None:
 def test_operations_guide_documents_story_scope_and_trusted_session_risk() -> None:
     """確認單則與清單的邊界、空結果及共用工作階段風險明確。"""
     guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
-    cookie_section = guide.partition("## 平台 Cookie 驗證")[2].partition("\n## ")[0]
-    anonymous_section = guide.partition("## 匿名平台限制")[2].partition("\n## ")[0]
+    cookie_section = guide.partition("## 平台 Cookie 掛載、輪替與撤銷")[2].partition("\n## ")[0]
+    anonymous_section = guide.partition("## 支援範圍與 Story 清單")[2].partition("\n## ")[0]
 
     assert "`/stories/<username>/<numeric-media-id>/`" in anonymous_section
     assert "best effort" in anonymous_section
@@ -231,7 +278,7 @@ def test_operations_guide_documents_story_scope_and_trusted_session_risk() -> No
         assert text in anonymous_section
     assert "Highlights" in anonymous_section
 
-    assert re.search(r"任何.*服務使用者.*間接使用.*operator Instagram", cookie_section)
+    assert re.search(r"任何.*服務使用者.*間接使用.*operator.*Instagram.*X", cookie_section)
     for audience in ("私人", "Close Friends", "受眾限定"):
         assert audience in cookie_section
     assert "可信網路" in cookie_section
@@ -241,10 +288,8 @@ def test_operations_guide_documents_story_scope_and_trusted_session_risk() -> No
 def test_operations_guide_documents_cookie_lifecycle_and_story_error_split() -> None:
     """驗證 Cookie lifecycle 與 Story 錯誤診斷分類文件。"""
     guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
-    cookie_section = guide.partition("## 平台 Cookie 驗證")[2].partition("\n## ")[0]
-    diagnostics = guide.partition("## Instagram Story Extraction Diagnostics")[2].partition(
-        "\n## "
-    )[0]
+    cookie_section = guide.partition("## 平台 Cookie 掛載、輪替與撤銷")[2].partition("\n## ")[0]
+    diagnostics = guide.partition("## Instagram Story 擷取診斷")[2].partition("\n## ")[0]
     troubleshooting = guide.partition("## 故障排除")[2].partition("\n## ")[0]
 
     assert re.search(r"新.*extractor process.*(?:立即|重新)讀取", cookie_section)
@@ -336,16 +381,14 @@ def test_operations_guide_documents_cookie_lifecycle_and_story_error_split() -> 
 def test_operations_guide_documents_instagram_extractor_compatibility() -> None:
     """驗證通用相容性排錯、版本來源與 candidate gate，不綁定歷史升級紀錄。"""
     guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
-    assert "## Instagram Extractor Compatibility" in guide
-    compatibility = guide.partition("## Instagram Extractor Compatibility")[2].partition("\n## ")[0]
+    assert "## Instagram extractor 相容性排查" in guide
+    compatibility = guide.partition("## Instagram extractor 相容性排查")[2].partition("\n## ")[0]
 
     for required_text in (
         "零退出",
         "source pin",
         "service app is not running",
-        "com.docker.compose.project",
-        "com.docker.compose.service",
-        "docker ps --filter label=com.docker.compose.service=app",
+        "#既有部署與停止",
         "docker inspect --format",
         "docker logs --since 10m '<container>'",
         "git rev-parse HEAD",
@@ -365,6 +408,15 @@ def test_operations_guide_documents_instagram_extractor_compatibility() -> None:
         "#自動化檢查",
     ):
         assert required_text in compatibility
+
+    existing_deployment = guide.partition("### 既有部署與停止")[2].partition("\n## ")[0]
+    for required_text in (
+        "service app is not running",
+        "com.docker.compose.project",
+        "com.docker.compose.service",
+        "docker ps --filter label=com.docker.compose.service=app",
+    ):
+        assert required_text in existing_deployment
 
     assert compatibility.index("gallery-dl --version") < compatibility.index(
         "verify_gallery_contract.py"
@@ -389,10 +441,10 @@ def test_operations_guide_documents_instagram_extractor_compatibility() -> None:
 def test_operations_guide_documents_limited_story_video_compatibility() -> None:
     """驗證 Story video mode 與同筆來源轉換不擴大既有安全邊界。"""
     guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
-    compatibility = guide.partition("## Instagram Extractor Compatibility")[2].partition("\n## ")[0]
+    compatibility = guide.partition("## Instagram extractor 相容性排查")[2].partition("\n## ")[0]
 
     for required_text in (
-        "pinned `gallery-dl` 1.32.20",
+        "目前 pinned `gallery-dl`",
         "不強制 `extractor.instagram.videos=merged`",
         "Instagram Post／Reel 繼續使用 merged",
         "同一 URL media record 的 top-level 非空 `video_url`",
@@ -411,9 +463,7 @@ def test_operations_guide_documents_limited_story_video_compatibility() -> None:
 def test_operations_guide_documents_ephemeral_story_smoke_safety() -> None:
     """Verify live Story smoke input and output remain ephemeral and secret-safe."""
     guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
-    smoke_section = guide.partition("## Owner-controlled manual smoke tests")[2].partition("\n## ")[
-        0
-    ]
+    smoke_section = guide.partition("## 人工 smoke 驗證")[2].partition("\n## ")[0]
 
     assert re.search(r"owner-controlled.*Story URL.*當下有效", smoke_section)
     for destination in ("repository", "CI", "log", "shell command history"):
@@ -428,9 +478,7 @@ def test_operations_guide_documents_ephemeral_story_smoke_safety() -> None:
 def test_operations_guide_documents_optional_story_file_workflow() -> None:
     """Verify the optional Story smoke file is private, ephemeral, and non-CI."""
     guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
-    smoke_section = guide.partition("## Owner-controlled manual smoke tests")[2].partition("\n## ")[
-        0
-    ]
+    smoke_section = guide.partition("## 人工 smoke 驗證")[2].partition("\n## ")[0]
 
     for required_text in (
         "mktemp /tmp/",

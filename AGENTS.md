@@ -180,9 +180,7 @@ Extractor 診斷變更另驗證 `tests/unit/test_errors.py`、`tests/unit/test_l
 
 - `pyproject.toml` 的精確 pin 與 `uv lock` 更新後的 `uv.lock`。
 - `LICENSES/gallery-dl.txt` 的版本與 source release 連結。
-- `OPERATIONS.md`「Instagram Extractor Compatibility」中的 pinned 版本，以及其他仍寫死版本的段落；可改為不帶版本的敘述時優先改寫。
-- `tests/test_operations_docs.py` 中斷言版本字串的測試。
-- 依官方 release notes 核對 Story／Post／Reel 相容性說明是否仍成立，不以版本更新本身宣稱修復。
+- 依官方 release notes 核對 Story／Post／Reel 相容性說明是否仍成立，不以版本更新本身宣稱修復；需要時更新 `OPERATIONS.md`「Instagram extractor 相容性排查」。該章節不寫死套件版本（`tests/test_operations_docs.py` 會檢查），不必隨版本號同步。
 
 Dockerfile 的 APK 修補 pin 另需同步 `OPERATIONS.md`「Alpine runtime 修補與版本核對」、`tests/container/test_container.py` 與 `tests/test_operations_docs.py` 的 pin 清單。
 
