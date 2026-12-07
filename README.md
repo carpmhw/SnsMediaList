@@ -6,6 +6,22 @@
 
 **自架式 Instagram 與 X 媒體整理、預覽及下載工具**
 
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![Pydantic](https://img.shields.io/badge/Pydantic-E92063?logo=pydantic&logoColor=white)](https://docs.pydantic.dev/)
+[![gallery-dl](https://img.shields.io/badge/gallery--dl-extractor-4B5563)](https://github.com/mikf/gallery-dl)
+[![MCP](https://img.shields.io/badge/MCP-Server-000000?logo=modelcontextprotocol&logoColor=white)](#mcp-server)
+[![JavaScript](https://img.shields.io/badge/Vanilla_JS-F7DF1E?logo=javascript&logoColor=black)](src/sns_media_list/static/)
+[![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)](Dockerfile)
+[![Nginx](https://img.shields.io/badge/Nginx-009639?logo=nginx&logoColor=white)](deploy/nginx/sns-media-list.conf)
+<br>
+[![uv](https://img.shields.io/badge/uv-DE5FE9?logo=uv&logoColor=white)](https://docs.astral.sh/uv/)
+[![Ruff](https://img.shields.io/badge/Ruff-D7FF64?logo=ruff&logoColor=black)](https://docs.astral.sh/ruff/)
+[![mypy strict](https://img.shields.io/badge/mypy-strict-2A6DB2)](pyproject.toml)
+[![pytest](https://img.shields.io/badge/pytest-0A9EDC?logo=pytest&logoColor=white)](tests/)
+[![Playwright](https://img.shields.io/badge/Playwright-2EAD33)](tests/browser/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
+
 [功能特色](#功能特色) • [快速開始](#快速開始) • [MCP](#mcp-server) • [本機開發](#本機開發) • [操作指南](OPERATIONS.md)
 
 </div>
