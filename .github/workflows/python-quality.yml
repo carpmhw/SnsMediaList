@@ -25,8 +25,16 @@ jobs:
       - name: Install pinned uv
         run: python -m pip install 'uv==0.11.29'
 
+      - name: Regenerate filelock 4.3.3 lock for review
+        run: |
+          uv lock --upgrade-package 'filelock==4.3.3'
+          git diff -- uv.lock
+
       - name: Verify dependency lock and install development requirements
         run: uv sync --locked --extra dev --python 3.12
+
+      - name: Audit installed dependencies
+        run: uv run --locked --extra dev pip-audit --local
 
       - name: Run unit, API, integration, and documentation tests
         run: |
