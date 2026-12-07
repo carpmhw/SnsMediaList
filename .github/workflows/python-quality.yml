@@ -28,6 +28,9 @@ jobs:
       - name: Verify dependency lock and install development requirements
         run: uv sync --locked --extra dev --python 3.12
 
+      - name: Audit installed dependencies
+        run: uv run --locked --extra dev pip-audit --local
+
       - name: Run unit, API, integration, and documentation tests
         run: |
           uv run --locked --extra dev pytest -q \
