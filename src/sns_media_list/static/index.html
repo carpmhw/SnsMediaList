@@ -7,11 +7,25 @@
     <title>SNS Media List</title>
     <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="16x16 32x32 48x48">
     <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <script src="/preferences.js"></script>
     <link rel="stylesheet" href="/styles.css">
   </head>
   <body>
     <header class="site-brand">
       <p class="brand-mark">SNS / MEDIA</p>
+      <div class="display-preferences">
+        <label for="theme-select">外觀</label>
+        <select id="theme-select">
+          <option value="system">跟隨系統</option>
+          <option value="light">淺色</option>
+          <option value="dark">深色</option>
+        </select>
+        <label for="density-select">排列</label>
+        <select id="density-select">
+          <option value="comfortable">一般</option>
+          <option value="compact">緊湊</option>
+        </select>
+      </div>
     </header>
     <main class="app-shell">
       <section class="workspace-hero" aria-labelledby="page-title">

@@ -40,6 +40,8 @@ const multilineError = document.querySelector('#multiline-error');
 const multilineConfirm = document.querySelector('#multiline-confirm');
 const multilineCancel = document.querySelector('#multiline-cancel');
 const clearWorkspaceButton = document.querySelector('#clear-workspace');
+const themeSelect = document.querySelector('#theme-select');
+const densitySelect = document.querySelector('#density-select');
 const quickActions = document.querySelector('#quick-actions');
 const quickSummary = document.querySelector('#quick-actions-summary');
 const quickClear = document.querySelector('#quick-clear');
@@ -77,6 +79,8 @@ const viewer = createMediaViewer({
   /** 檢視器單檔下載與卡片共用預檢與原生交接；signal 中止後不再建立下載。 */
   onDownload: (group, index, signal) => preflightAndStartDownload(
     group.payload.media[index], signal, () => signal.throwIfAborted()),
+  /** 檢視或下載明確回報參照過期時，只標示該項並提供群組復原。 */
+  onExpired: (group, index) => markItemExpired(group, index),
   /** 無有效觸發入口時回到分析欄位。 */
   focusFallback: () => input.focus(),
 });
@@ -835,15 +839,17 @@ async function copyFilename(filename, button) {
   copyFeedbackStates.set(button, { message, timer });
 }
 
-/** Create a local visual fallback for media without a raster preview. */
-function createFallbackTile(media) {
+/** 依證據建立本機回退圖塊：沒有預覽來源時標示沒有縮圖，用盡重試才標示預覽載入失敗。 */
+function createFallbackTile(media, failed = false) {
   const fallback = document.createElement('div');
   fallback.className = 'fallback-tile';
   const text = document.createElement('div');
   const title = document.createElement('strong');
   title.textContent = media.media_type === 'video' ? '影片' : '媒體';
   const detail = document.createElement('span');
-  detail.textContent = '找不到預覽。請下載原始檔案。';
+  detail.textContent = failed
+    ? '預覽載入失敗，仍可檢視或下載原始檔案。'
+    : '沒有縮圖，仍可檢視或下載原始檔案。';
   text.append(title, detail);
   fallback.append(text);
   return fallback;
@@ -861,12 +867,13 @@ function isCurrentPreviewEntry(entry) {
   );
 }
 
-/** 只替換失敗預覽，保留同卡片的選取控制、焦點與媒體資訊。 */
+/** 只替換失敗預覽並標示預覽失敗，保留同卡片的選取控制、焦點與媒體資訊。 */
 function replacePreviewWithFallback(entry) {
   if (!isCurrentPreviewEntry(entry)) {
     return;
   }
-  entry.image.replaceWith(createFallbackTile({ media_type: entry.mediaType }));
+  entry.visual.dataset.previewState = 'failed';
+  entry.image.replaceWith(createFallbackTile({ media_type: entry.mediaType }, true));
 }
 
 /** Queue one retry after the minimum delay advertised by local rate limits. */
@@ -882,10 +889,13 @@ function schedulePreviewRetry(entry) {
   previewRetryTimers.add(timer);
 }
 
-/** Finish one preview attempt and advance the bounded queue. */
+/** 完成一次預覽嘗試並推進有界佇列；成功即解除骨架，失敗在重試延遲期間維持排隊狀態。 */
 function completePreviewAttempt(entry, loaded) {
   if (!isCurrentPreviewEntry(entry)) {
     return;
+  }
+  if (loaded) {
+    entry.visual.dataset.previewState = 'loaded';
   }
   if (activePreview !== entry) {
     if (!loaded) {
@@ -932,13 +942,19 @@ function renderMediaCard(group, media, index, groupNumber) {
 
   const visual = document.createElement('div');
   visual.className = 'media-visual';
+  // 預覽狀態只依既有資料與佇列結果判斷，不為此另送請求。
   if (media.preview_url === LOCAL_PREVIEW_URL) {
     const image = document.createElement('img');
     image.src = LOCAL_PREVIEW_URL;
     image.alt = `${media.media_type === 'video' ? '影片' : '圖片'} ${index + 1} 預覽`;
     image.dataset.mediaType = media.media_type;
-    visual.append(image);
+    const note = document.createElement('span');
+    note.className = 'preview-note';
+    note.textContent = '沒有縮圖';
+    visual.dataset.previewState = 'none';
+    visual.append(image, note);
   } else if (media.preview_url) {
+    visual.dataset.previewState = 'queued';
     const image = document.createElement('img');
     image.alt = `${media.media_type === 'video' ? '影片' : '圖片'} ${index + 1} 預覽`;
     image.dataset.mediaType = media.media_type;
@@ -957,6 +973,7 @@ function renderMediaCard(group, media, index, groupNumber) {
     image.addEventListener('error', () => completePreviewAttempt(entry, false));
     previewQueue.push(entry);
   } else {
+    visual.dataset.previewState = 'none';
     visual.append(createFallbackTile(media));
   }
 
@@ -1383,6 +1400,7 @@ async function downloadSelectedMedia(group, retryIndices = null) {
         updateQuickActions();
         const expired = error.code === 'token_expired' || error.code === 'token_not_found';
         failures.push({ index: indices[index], filename: media.filename, expired });
+        if (expired) markItemExpired(group, indices[index]);
         needsRecovery ||= expired;
         if (run.fatal) {
           break;
@@ -1436,6 +1454,21 @@ function renderDownloadFailures(group, failures) {
   const retryable = failures.filter(item => !item.expired).length;
   group.retryFailuresButton.hidden = retryable === 0;
   group.retryFailuresButton.textContent = `重試失敗項目（${retryable}）`;
+}
+
+/** 只在下載或檢視明確回報參照過期時標示該項，不推論其他項目；同時提供群組復原入口。 */
+function markItemExpired(group, index) {
+  const card = group.root.querySelectorAll('.media-card')[index];
+  if (!card) return;
+  card.dataset.reference = 'expired';
+  let note = card.querySelector('.media-state');
+  if (!note) {
+    note = document.createElement('p');
+    note.className = 'media-state';
+    card.querySelector('.media-body').prepend(note);
+  }
+  note.textContent = '下載參照已過期，請重新分析此組。';
+  offerGroupRecovery(group);
 }
 
 /** 依結果群組編號命名安全 token 復原操作，不更動復原流程。 */
@@ -1548,7 +1581,8 @@ function renderResults(payload, isSingleResult = false, existingGroup = null, be
   sourceLink.href = payload.post_url;
   const resultsSummary = document.createElement('p');
   resultsSummary.className = 'results-summary';
-  resultsSummary.textContent = `${payload.media.length} 個媒體項目已準備就緒`;
+  const imageCount = payload.media.filter(media => media.media_type === 'image').length;
+  resultsSummary.textContent = `${payload.media.length} 個媒體項目已準備就緒：圖片 ${imageCount}、影片 ${payload.media.length - imageCount}`;
   const unavailableWarning = document.createElement('p');
   unavailableWarning.className = 'warning';
   unavailableWarning.setAttribute('role', 'status');
@@ -1676,7 +1710,7 @@ async function downloadMedia(group, media, downloadButton) {
       setGroupStatus(group, '無法啟動下載。', 'error');
       setGroupError(group, error.message || '無法完成下載。');
       setStatus(error.message || '無法完成下載。', 'error');
-      offerGroupRecovery(group);
+      markItemExpired(group, group.payload.media.indexOf(media));
     } else {
       setGroupStatus(group, '無法啟動下載。', 'error');
       setGroupError(group, error.message || '無法完成下載。');
@@ -1717,6 +1751,19 @@ function clearWorkspace() {
   updateExtractionControls();
   setStatus('已清空工作區。');
   (input.disabled ? batchInput : input).focus();
+}
+
+/**
+ * 立即在本頁套用外觀或排列偏好，只改根元素屬性，不重建卡片或中斷工作。
+ * 本機儲存受阻時只影響下次開頁，目前頁面照常切換。
+ */
+function savePreference(name, value) {
+  document.documentElement.dataset[name] = value;
+  try {
+    window.localStorage.setItem(`sns-media-list.${name}`, value);
+  } catch (_error) {
+    // 瀏覽器拒絕本機儲存時只在本頁生效。
+  }
 }
 
 /** Re-submit the last URL after a token recovery action. */
@@ -1777,6 +1824,10 @@ batchInput.addEventListener('keydown', event => {
 });
 singlePasteButton.addEventListener('click', () => pasteFromClipboard(input));
 clearWorkspaceButton.addEventListener('click', clearWorkspace);
+themeSelect.value = document.documentElement.dataset.theme;
+densitySelect.value = document.documentElement.dataset.density;
+themeSelect.addEventListener('change', () => savePreference('theme', themeSelect.value));
+densitySelect.addEventListener('change', () => savePreference('density', densitySelect.value));
 batchPasteButton.addEventListener('click', () => pasteFromClipboard(batchInput));
 /** 整理只移除空白行與重複網址並保留首筆，不截斷超量內容。 */
 tidyButton.addEventListener('click', () => {

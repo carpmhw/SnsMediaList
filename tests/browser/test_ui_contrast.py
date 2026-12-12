@@ -230,3 +230,145 @@ def test_touch_mode_switch_stays_operable(touch_page: Page, base_url: str) -> No
             touch_page.locator(f"#{'single' if name == 'batch' else 'batch'}-mode-button")
         ).to_have_attribute("aria-pressed", "false")
         assert text_contrast(control) >= 4.5
+
+
+THEME_KEY = "sns-media-list.theme"
+DENSITY_KEY = "sns-media-list.density"
+
+
+def theme_state(page: Page) -> list[str]:
+    """讀取根元素偏好屬性與實際解析的 color-scheme 背景亮暗。"""
+    return page.evaluate(
+        r"""/** 以 body 背景亮度判斷實際外觀，不只看屬性。 */ () => {
+          const [r, g, b] = getComputedStyle(document.body).backgroundColor
+            .match(/[\d.]+/g).map(Number);
+          return [document.documentElement.dataset.theme,
+            document.documentElement.dataset.density,
+            (r + g + b) / 3 > 128 ? 'light' : 'dark'];
+        }"""
+    )
+
+
+def test_system_theme_follows_live_changes_and_override_persists(page: Page, base_url: str) -> None:
+    """初次跟隨系統且即時變色；明確選擇覆寫系統並在重載後恢復。"""
+    page.emulate_media(color_scheme="light")
+    page.goto(base_url)
+    theme = page.get_by_role("combobox", name="外觀", exact=True)
+    density = page.get_by_role("combobox", name="排列", exact=True)
+    expect(theme).to_have_value("system")
+    expect(density).to_have_value("comfortable")
+    assert theme_state(page) == ["system", "comfortable", "light"]
+    page.emulate_media(color_scheme="dark")
+    assert theme_state(page) == ["system", "comfortable", "dark"]
+    theme.select_option(label="淺色")
+    assert theme_state(page) == ["light", "comfortable", "light"]
+    page.emulate_media(color_scheme="light")
+    theme.select_option(label="深色")
+    assert theme_state(page) == ["dark", "comfortable", "dark"]
+    density.select_option(label="緊湊")
+    page.reload()
+    expect(theme).to_have_value("dark")
+    expect(density).to_have_value("compact")
+    assert theme_state(page) == ["dark", "compact", "dark"]
+    assert page.evaluate("/** 只保存兩個列舉偏好。 */ () => ({...localStorage})") == {
+        THEME_KEY: "dark",
+        DENSITY_KEY: "compact",
+    }
+
+
+def test_corrupt_preferences_fall_back_to_defaults(page: Page, base_url: str) -> None:
+    """損壞或未知的保存值不套用，回到跟隨系統與一般排列。"""
+    page.add_init_script(
+        f"localStorage.setItem('{THEME_KEY}', 'neon');localStorage.setItem('{DENSITY_KEY}', '<x>');"
+    )
+    page.emulate_media(color_scheme="dark")
+    page.goto(base_url)
+    assert theme_state(page) == ["system", "comfortable", "dark"]
+    expect(page.get_by_role("combobox", name="外觀", exact=True)).to_have_value("system")
+
+
+def test_refused_storage_keeps_in_page_switching(page: Page, base_url: str) -> None:
+    """本機儲存遭拒時不報錯，頁內仍可切換，重新開頁回到預設。"""
+    errors: list[str] = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.add_init_script(
+        """/** 模擬瀏覽器拒絕本機儲存。 */
+        Object.defineProperty(window, 'localStorage', {
+          configurable: true, get() { throw new DOMException('denied', 'SecurityError'); },
+        });"""
+    )
+    page.emulate_media(color_scheme="light")
+    page.goto(base_url)
+    page.get_by_role("combobox", name="外觀", exact=True).select_option(label="深色")
+    page.get_by_role("combobox", name="排列", exact=True).select_option(label="緊湊")
+    assert theme_state(page) == ["dark", "compact", "dark"]
+    page.reload()
+    assert theme_state(page) == ["system", "comfortable", "light"]
+    assert errors == []
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_both_themes_keep_text_contrast(page: Page, base_url: str, theme: str) -> None:
+    """兩套色彩的首屏、表單、狀態、結果、固定列與檢視器文字對比皆至少 4.5:1。"""
+    page.set_viewport_size({"width": 1280, "height": 900})
+    page.emulate_media(color_scheme="dark" if theme == "light" else "light")
+    open_results(page, base_url)
+    page.get_by_role("combobox", name="外觀", exact=True).select_option(theme)
+    page.locator(".media-selection").first.check()
+    page.locator(".media-card").first.scroll_into_view_if_needed()
+    selectors = [
+        ".brand-mark",
+        "#page-title",
+        ".lede",
+        "#url-help",
+        "#privacy-reminder",
+        "#single-mode-button",
+        "#batch-mode-button",
+        "#analyze-button",
+        "#status span",
+        ".results-summary",
+        ".selection-summary",
+        ".media-filename",
+        ".copy-filename",
+        ".media-view",
+        ".download-action",
+        ".site-footer",
+        "#quick-actions-summary",
+        "#quick-download",
+    ]
+    for selector in selectors:
+        control = page.locator(selector).first
+        control.scroll_into_view_if_needed()
+        assert text_contrast(control) >= 4.5, selector
+    for name, expected in [("single", "underline"), ("batch", "none")]:
+        assert (
+            page.locator(f"#{name}-mode-button").evaluate(
+                "/** 目前模式以底線而非只用顏色區分。 */ "
+                "el => getComputedStyle(el).textDecorationLine"
+            )
+            == expected
+        )
+    assert (
+        page.locator(".media-card").first.evaluate(
+            "/** 已選卡片以外框標示。 */ el => getComputedStyle(el).outlineStyle"
+        )
+        != "none"
+    )
+    page.locator(".media-view").first.click()
+    page.wait_for_function("document.querySelector('#viewer-content img')?.naturalWidth === 1600")
+    for selector in [
+        "#viewer-heading",
+        "#viewer-filename",
+        "#viewer-group",
+        "#viewer-close",
+        "#viewer-next",
+        "#viewer-download",
+    ]:
+        assert text_contrast(page.locator(selector)) >= 4.5, selector
+    current = page.locator("#viewer-strip button[aria-current='true']")
+    assert (
+        current.evaluate(
+            "/** 目前縮圖以外框而非只用顏色標示。 */ el => getComputedStyle(el).outlineStyle"
+        )
+        != "none"
+    )

@@ -162,7 +162,7 @@ def test_static_assets_include_responsive_and_recovery_hooks() -> None:
     assert "token_not_found" in javascript.text
     assert "method: 'HEAD'" in javascript.text
     assert ".blob()" not in javascript.text
-    assert "--accent: #79b8ff" in css.text
+    assert "--accent: light-dark(#0b5cad, #79b8ff)" in css.text
     assert ".workspace-hero" in css.text
     assert ".analysis-workbench" in css.text
     assert ".analysis-loading" in css.text

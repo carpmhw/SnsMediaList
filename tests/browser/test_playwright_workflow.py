@@ -806,7 +806,7 @@ def test_story_submission_uses_existing_workflow(page: Page, base_url: str) -> N
     expect(page.locator("#extraction-form #post-url")).to_have_count(1)
     expect(page.locator("#extraction-form #analyze-button")).to_have_count(1)
     expect(page.get_by_role("radio")).to_have_count(0)
-    expect(page.get_by_role("combobox")).to_have_count(0)
+    expect(page.locator("#extraction-form").get_by_role("combobox")).to_have_count(0)
     page.fill("#post-url", STORY_URL)
     page.click("#analyze-button")
 
@@ -1080,7 +1080,7 @@ def test_x_video_download_saves_exact_attachment(
     page.fill("#post-url", "https://x.com/creator/status/1")
     page.click("#analyze-button")
 
-    expect(page.locator(".fallback-tile")).to_contain_text("找不到預覽")
+    expect(page.locator(".fallback-tile")).to_contain_text("沒有縮圖")
     assert page.locator("video").count() == 0
     assert download_request_methods == []
     with page.expect_download() as download_info:
@@ -1463,7 +1463,7 @@ def test_generated_preview_renders_and_failed_preview_uses_local_fallback(
     expect(page.locator(".media-visual img")).to_be_visible()
 
     page.locator(".media-visual img").evaluate("element => element.src = element.src + '?retry=1'")
-    expect(page.locator(".fallback-tile")).to_contain_text("找不到預覽")
+    expect(page.locator(".fallback-tile")).to_contain_text("預覽載入失敗")
     assert len(preview_calls) == 2
 
 

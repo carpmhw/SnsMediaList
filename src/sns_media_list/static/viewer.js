@@ -2,7 +2,7 @@
  * 以單一 native dialog 管理原圖檢視、共享選取與可取消授權預檢。
  * 單檔下載由 app 注入 onDownload（共用 HEAD 預檢與原生下載），檢視器只負責觸發與顯示結果。
  */
-export function createMediaViewer({ onSelection, onRecover, onDownload, focusFallback }) {
+export function createMediaViewer({ onSelection, onRecover, onDownload, onExpired, focusFallback }) {
   const dialog = document.querySelector('#media-viewer');
   const filename = document.querySelector('#viewer-filename');
   const kind = document.querySelector('#viewer-kind');
@@ -122,7 +122,7 @@ export function createMediaViewer({ onSelection, onRecover, onDownload, focusFal
     opener = null;
   }
 
-  /** 將授權或媒體失敗轉成固定訊息，不顯示來源 body 或例外。 */
+  /** 將授權或媒體失敗轉成固定訊息，不顯示來源 body 或例外；確認過期時通知 app 標示該項。 */
   function showFailure(entry, status = 0) {
     if (!isCurrent(entry)) return;
     const expired = status === 404 || status === 410;
@@ -131,6 +131,7 @@ export function createMediaViewer({ onSelection, onRecover, onDownload, focusFal
         : '目前無法檢視此媒體，請關閉後使用原有下載功能。';
     message.hidden = false;
     recovery.hidden = !expired;
+    if (expired) onExpired(entry.group, entry.index);
     size.disabled = true;
     play.disabled = true;
     if (entry.node?.tagName === 'VIDEO') {
@@ -437,6 +438,7 @@ export function createMediaViewer({ onSelection, onRecover, onDownload, focusFal
       if (error.code === 'token_expired' || error.code === 'token_not_found') {
         message.textContent = '下載參照已過期，請重新分析此群組。';
         recovery.hidden = false;
+        onExpired(entry.group, entry.index);
       } else {
         message.textContent = error.message || '無法啟動下載。';
       }
