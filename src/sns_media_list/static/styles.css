@@ -31,7 +31,7 @@
 
 .media-viewer[open] {
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto minmax(0, 1fr) auto auto;
   gap: 0.75rem;
 }
 
@@ -93,6 +93,8 @@
   background: var(--canvas);
   overscroll-behavior: contain;
   scrollbar-color: var(--line) var(--canvas);
+  /* 水平滑動交給換頁判定，保留垂直捲動與瀏覽器縮放。 */
+  touch-action: pan-y pinch-zoom;
 }
 
 .viewer-content img,
@@ -110,6 +112,17 @@
 
 .viewer-content.actual-size {
   display: block;
+  cursor: grab;
+  /* 放大時單指拖曳由檢視器平移，仍保留雙指縮放。 */
+  touch-action: pinch-zoom;
+}
+
+.viewer-pan {
+  display: contents;
+}
+
+.viewer-pan[hidden] {
+  display: none;
 }
 
 .viewer-content.actual-size img {
@@ -122,6 +135,66 @@
 .viewer-actions {
   grid-row: 4;
   flex-wrap: wrap;
+}
+
+.viewer-strip {
+  grid-row: 5;
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+  max-height: 64px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  padding: 2px;
+  scrollbar-color: var(--line) var(--surface);
+}
+
+.viewer-strip button {
+  position: relative;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0;
+  background: var(--surface-soft);
+  color: var(--text);
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.viewer-strip button:where(:hover:not(:disabled)) {
+  border-color: var(--accent);
+  background: var(--surface-soft);
+}
+
+.viewer-strip canvas {
+  width: 100%;
+  height: 100%;
+}
+
+.viewer-strip button[aria-current="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* 已選項目以角標標示，不只依靠顏色。 */
+.viewer-strip button.is-selected::after {
+  content: "✓";
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 16px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 0.7rem;
+  line-height: 16px;
+  text-align: center;
 }
 
 .viewer-selection {

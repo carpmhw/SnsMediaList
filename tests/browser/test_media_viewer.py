@@ -607,3 +607,132 @@ def test_viewer_available_engines(engine_page: Page, base_url: str) -> None:
     """各引擎驗證真正播放／seek 及手機尺寸的鍵盤與焦點契約。"""
     test_viewer_video_manual_play_and_seek(engine_page, base_url)
     test_viewer_fits_viewport_and_keyboard(engine_page, base_url, 375, 800)
+
+
+def open_strip_results(page: Page, base_url: str) -> tuple[list[str], list[tuple[str, str]]]:
+    """建立 10 項混合媒體（第 8 項無預覽）與 3 項的第二組，回傳預覽與原檔請求紀錄。"""
+    previews: list[str] = []
+    views: list[tuple[str, str]] = []
+
+    def payload(group: int, count: int) -> dict[str, object]:
+        """每三項含一部影片，第一組第 8 項刻意沒有預覽。"""
+        return {
+            **SUCCESS_PAYLOAD,
+            "post_url": f"https://x.com/creator/status/{group}",
+            "unavailable_media_count": 0,
+            "media": [
+                {
+                    **SUCCESS_PAYLOAD["media"][0],
+                    "filename": f"g{group}-{index + 1}.png",
+                    "media_type": "video" if index % 3 == 2 else "image",
+                    "preview_url": None
+                    if group == 1 and index == 7
+                    else f"/api/media/g{group}p{index}/preview",
+                    "download_url": f"/api/media/g{group}i{index}/download",
+                }
+                for index in range(count)
+            ],
+        }
+
+    def extraction(route: Route) -> None:
+        """依來源回傳對應群組。"""
+        group = int(route.request.post_data_json["url"].rsplit("/", 1)[-1])
+        route.fulfill(json=payload(group, 10 if group == 1 else 3))
+
+    def preview(route: Route) -> None:
+        """記錄預覽請求並回傳可解碼圖片。"""
+        previews.append(route.request.url)
+        route.fulfill(content_type="image/png", body=workflow.PREVIEW_BYTES)
+
+    def view(route: Route) -> None:
+        """記錄原檔請求；HEAD 只授權，GET 回傳原圖。"""
+        views.append((route.request.method, route.request.url.split("/api/media/")[1]))
+        if route.request.method == "HEAD":
+            route.fulfill(status=204)
+        else:
+            route.fulfill(content_type="image/png", body=original_png())
+
+    page.route("**/api/extractions", extraction)
+    page.route("**/api/media/*/preview", preview)
+    page.route("**/api/media/*/view", view)
+    page.goto(base_url)
+    page.fill("#post-url", "https://x.com/creator/status/1")
+    page.click("#analyze-button")
+    page.click("#batch-mode-button")
+    page.fill("#batch-post-urls", "https://x.com/creator/status/2")
+    page.click("#analyze-batch-button")
+    expect(page.locator(".result-group")).to_have_count(2)
+    page.wait_for_function(
+        "/** 等待全部有預覽的卡片解碼完成。 */ () => "
+        "[...document.querySelectorAll('.media-visual img')].every(img => img.naturalWidth > 0)"
+    )
+    return previews, views
+
+
+def test_viewer_strip_jumps_to_missing_preview_item(page: Page, base_url: str) -> None:
+    """勾選第 1 項後跳到無縮圖的第 8 項：位置、標示與選取數正確，只載入目前項目。"""
+    previews, views = open_strip_results(page, base_url)
+    preview_count = len(previews)
+    assert preview_count == 12
+    first = page.locator(".result-group").first
+    first.locator(".media-selection").first.check()
+    first.locator(".media-view").first.click()
+    dialog = page.get_by_role("dialog", name="原始媒體檢視")
+    expect(dialog.locator("#viewer-group")).to_have_text("第 1 組")
+    expect(dialog.locator("#viewer-position")).to_have_text("1 / 10")
+    expect(dialog.locator("#viewer-selected-count")).to_have_text("已選 1")
+    strip = dialog.get_by_role("group", name="同組項目", exact=True)
+    buttons = strip.get_by_role("button")
+    expect(buttons).to_have_count(10)
+    expect(strip.locator("img")).to_have_count(0)
+    expect(strip.locator("canvas")).to_have_count(9)
+    expect(buttons.first).to_have_attribute("aria-current", "true")
+    eighth = strip.get_by_role("button", name="跳至項目 08，第 1 組", exact=True)
+    expect(eighth).to_contain_text("8")
+    eighth.click()
+    expect(dialog.locator("#viewer-position")).to_have_text("8 / 10")
+    expect(eighth).to_have_attribute("aria-current", "true")
+    expect(buttons.first).not_to_have_attribute("aria-current", "true")
+    expect(page.locator("#viewer-selected")).not_to_be_checked()
+    expect(dialog.locator("#viewer-selected-count")).to_have_text("已選 1")
+    page.locator("#viewer-selected").check()
+    expect(dialog.locator("#viewer-selected-count")).to_have_text("已選 2")
+    expect(first.locator(".media-selection").nth(7)).to_be_checked()
+    page.wait_for_function("document.querySelector('#viewer-content img')?.naturalWidth === 1600")
+    assert len(previews) == preview_count
+    assert views == [
+        ("HEAD", "g1i0/view"),
+        ("GET", "g1i0/view"),
+        ("HEAD", "g1i7/view"),
+        ("GET", "g1i7/view"),
+    ]
+
+
+def test_viewer_strip_keyboard_and_group_isolation(page: Page, base_url: str) -> None:
+    """縮圖列只有目前項目可 Tab，方向鍵換項後焦點跟隨；第二組只列出自己的項目。"""
+    previews, views = open_strip_results(page, base_url)
+    preview_count = len(previews)
+    page.click("#next-result-group")
+    second = page.locator(".result-group").nth(1)
+    second.locator(".media-view").nth(1).click()
+    dialog = page.get_by_role("dialog", name="原始媒體檢視")
+    expect(dialog.locator("#viewer-group")).to_have_text("第 2 組")
+    expect(dialog.locator("#viewer-selected-count")).to_have_text("已選 0")
+    strip = dialog.get_by_role("group", name="同組項目", exact=True)
+    expect(strip.get_by_role("button")).to_have_count(3)
+    current = strip.get_by_role("button", name="跳至項目 02，第 2 組", exact=True)
+    expect(current).to_have_attribute("tabindex", "0")
+    expect(strip.locator("button[tabindex='0']")).to_have_count(1)
+    current.focus()
+    page.keyboard.press("ArrowRight")
+    expect(dialog.locator("#viewer-position")).to_have_text("3 / 3")
+    third = strip.get_by_role("button", name="跳至項目 03，第 2 組", exact=True)
+    expect(third).to_be_focused()
+    page.keyboard.press("ArrowRight")
+    expect(dialog.locator("#viewer-position")).to_have_text("3 / 3")
+    page.keyboard.press("Enter")
+    expect(dialog.locator("#viewer-position")).to_have_text("3 / 3")
+    page.keyboard.press("Escape")
+    expect(second.locator(".media-view").nth(1)).to_be_focused()
+    assert len(previews) == preview_count
+    assert {url.split("/")[0] for _, url in views} == {"g2i1", "g2i2"}

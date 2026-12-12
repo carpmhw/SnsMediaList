@@ -74,6 +74,9 @@ const viewer = createMediaViewer({
   },
   /** 沿用群組 recovery，不建立另一套擷取流程。 */
   onRecover: (group, recoveryButton) => reAnalyzeGroup(group, recoveryButton),
+  /** 檢視器單檔下載與卡片共用預檢與原生交接；signal 中止後不再建立下載。 */
+  onDownload: (group, index, signal) => preflightAndStartDownload(
+    group.payload.media[index], signal, () => signal.throwIfAborted()),
   /** 無有效觸發入口時回到分析欄位。 */
   focusFallback: () => input.focus(),
 });
@@ -1145,12 +1148,10 @@ async function preflightDownload(media, signal) {
   }
 }
 
-/** 在預檢成功後啟動原生下載；受控批次失效時不再建立連結。 */
-async function preflightAndStartDownload(media, run = null) {
-  await preflightDownload(media, run?.controller?.signal);
-  if (run) {
-    assertDownloadActive(run);
-  }
+/** 在預檢成功後啟動原生下載；呼叫端的 assertActive 在交接前確認工作仍有效，失效時不再建立連結。 */
+async function preflightAndStartDownload(media, signal = undefined, assertActive = () => {}) {
+  await preflightDownload(media, signal);
+  assertActive();
   const anchor = document.createElement('a');
   anchor.href = media.download_url;
   anchor.download = media.filename || 'media-file';
@@ -1363,7 +1364,7 @@ async function downloadSelectedMedia(group, retryIndices = null) {
         if (run.directory) {
           await downloadToFolder(run, media);
         } else {
-          await preflightAndStartDownload(media, run);
+          await preflightAndStartDownload(media, run.controller?.signal, () => assertDownloadActive(run));
         }
         run.started += 1;
         assertDownloadActive(run);

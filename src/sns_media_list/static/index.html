@@ -140,7 +140,7 @@
         <div>
           <h2 id="viewer-heading">原始媒體檢視</h2>
           <p id="viewer-filename" class="viewer-filename"></p>
-          <p class="viewer-details"><span id="viewer-kind"></span> · <span id="viewer-position" aria-live="polite"></span></p>
+          <p class="viewer-details"><span id="viewer-group"></span> · <span id="viewer-kind"></span> · <span id="viewer-position" aria-live="polite"></span> · <span id="viewer-selected-count"></span></p>
         </div>
         <button id="viewer-close" type="button" autofocus>關閉</button>
       </header>
@@ -151,9 +151,19 @@
         <button id="viewer-next" type="button">下一則</button>
         <label class="viewer-selection"><input id="viewer-selected" type="checkbox">選取此項</label>
         <button id="viewer-size" type="button">原始大小</button>
+        <button id="viewer-zoom-out" type="button">縮小</button>
+        <button id="viewer-zoom-in" type="button">放大</button>
+        <span id="viewer-pan" class="viewer-pan" hidden>
+          <button type="button" data-pan="left">向左平移</button>
+          <button type="button" data-pan="right">向右平移</button>
+          <button type="button" data-pan="up">向上平移</button>
+          <button type="button" data-pan="down">向下平移</button>
+        </span>
         <button id="viewer-play" type="button" hidden>播放影片</button>
         <button id="viewer-recovery" type="button" hidden>重新分析此群組</button>
+        <button id="viewer-download" type="button">下載此項</button>
       </div>
+      <div id="viewer-strip" class="viewer-strip" role="group" aria-label="同組項目"></div>
     </dialog>
     <script type="module" src="/app.js"></script>
   </body>
