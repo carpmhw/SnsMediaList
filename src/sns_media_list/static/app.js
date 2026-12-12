@@ -18,6 +18,8 @@ const stopBatchButton = document.querySelector('#stop-batch-button');
 const queueStatus = document.querySelector('#queue-status');
 const queueProgress = document.querySelector('#queue-progress');
 const queueItems = document.querySelector('#queue-items');
+const queueHeading = document.querySelector('#queue-heading');
+const retryFailedButton = document.querySelector('#retry-failed-button');
 const status = document.querySelector('#status');
 const results = document.querySelector('#results');
 const resultGroups = document.querySelector('#result-groups');
@@ -27,6 +29,24 @@ const nextResultGroupButton = document.querySelector('#next-result-group');
 const resultGroupPosition = document.querySelector('#result-group-position');
 const analysisWorkbench = document.querySelector('.analysis-workbench');
 const analysisLoading = document.querySelector('#analysis-loading');
+const singlePasteButton = document.querySelector('#paste-single');
+const batchPasteButton = document.querySelector('#paste-batch');
+const tidyButton = document.querySelector('#tidy-batch');
+const singleTypeHint = document.querySelector('#url-type-hint');
+const batchSummary = document.querySelector('#batch-summary');
+const multilinePrompt = document.querySelector('#multiline-prompt');
+const multilineMessage = document.querySelector('#multiline-message');
+const multilineError = document.querySelector('#multiline-error');
+const multilineConfirm = document.querySelector('#multiline-confirm');
+const multilineCancel = document.querySelector('#multiline-cancel');
+const clearWorkspaceButton = document.querySelector('#clear-workspace');
+const themeSelect = document.querySelector('#theme-select');
+const densitySelect = document.querySelector('#density-select');
+const quickActions = document.querySelector('#quick-actions');
+const quickSummary = document.querySelector('#quick-actions-summary');
+const quickClear = document.querySelector('#quick-clear');
+const quickStop = document.querySelector('#quick-stop');
+const quickDownload = document.querySelector('#quick-download');
 const LOCAL_PREVIEW_URL = '/placeholder.svg';
 const PREVIEW_RETRY_DELAY_MS = 1000;
 const BATCH_DOWNLOAD_DELAY_MS = 500;
@@ -38,10 +58,14 @@ let previewQueue = [];
 let activePreview = null;
 const previewRetryTimers = new Set();
 let activeBatchRun = null;
+let lastBatchRun = null;
 let activeExtraction = null;
 let activeResultGroupIndex = 0;
 const activeDownloadRuns = new Set();
 const copyFeedbackStates = new WeakMap();
+const groupsByRoot = new WeakMap();
+let resultsInView = false;
+let pendingMultiline = [];
 let downloadDetailSequence = 0;
 const viewer = createMediaViewer({
   /** 使用同一群組選取集合更新所有卡片與摘要。 */
@@ -52,6 +76,11 @@ const viewer = createMediaViewer({
   },
   /** 沿用群組 recovery，不建立另一套擷取流程。 */
   onRecover: (group, recoveryButton) => reAnalyzeGroup(group, recoveryButton),
+  /** 檢視器單檔下載與卡片共用預檢與原生交接；signal 中止後不再建立下載。 */
+  onDownload: (group, index, signal) => preflightAndStartDownload(
+    group.payload.media[index], signal, () => signal.throwIfAborted()),
+  /** 檢視或下載明確回報參照過期時，只標示該項並提供群組復原。 */
+  onExpired: (group, index) => markItemExpired(group, index),
   /** 無有效觸發入口時回到分析欄位。 */
   focusFallback: () => input.focus(),
 });
@@ -77,24 +106,135 @@ const ERROR_MESSAGES = {
   token_not_found: '下載參照已不可用，請重新分析內容。',
 };
 
-/** 依首次出現順序解析至多五個非空白 URL，並保留整批驗證錯誤。 */
+/**
+ * 依首次出現順序解析非空白 URL（去頭尾空白後完全相等才算重複），並保留整批驗證錯誤。
+ * 另回傳不受上限截斷的唯一清單與重複、空白行計數，供提示與整理共用同一份解析。
+ */
 function parseBatchUrls(value) {
-  const urls = [];
+  const lines = value.split('\n');
+  // 結尾換行產生的最後一個空字串不算使用者輸入的空白行。
+  if (lines.at(-1) === '') lines.pop();
+  const unique = [];
   const seen = new Set();
-  for (const line of value.split('\n')) {
+  let blanks = 0;
+  let duplicates = 0;
+  for (const line of lines) {
     const url = line.trim();
-    if (url && !seen.has(url)) {
+    if (!url) {
+      blanks += 1;
+    } else if (seen.has(url)) {
+      duplicates += 1;
+    } else {
       seen.add(url);
-      urls.push(url);
+      unique.push(url);
     }
   }
-  if (urls.length === 0) {
-    return { urls: [], error: '請至少輸入 1 個 URL。' };
+  let error = '';
+  if (unique.length === 0) error = '請至少輸入 1 個 URL。';
+  else if (unique.length > MAX_BATCH_URLS) error = '最多只能分析 5 個 URL。';
+  return { urls: error ? [] : unique, unique, blanks, duplicates, error };
+}
+
+/** 依 HTTPS 主機與路徑辨識常見支援類型；只作提示，不取代伺服器驗證或作為授權依據。 */
+function urlKind(value) {
+  const url = URL.parse(value);
+  if (!url || url.protocol !== 'https:') return '';
+  const host = url.hostname.toLowerCase().replace(/^(www|m|mobile)\./, '');
+  const [first, second, third] = url.pathname.split('/').filter(Boolean);
+  if (host === 'instagram.com') {
+    if (first === 'p' && second) return 'Instagram 貼文';
+    if (first === 'reel' && second) return 'Instagram Reel';
+    if (first === 'stories' && second && /^\d+$/.test(third || '')) return '單則 Story';
+    if (first === 'stories' && second && !third) return 'Story 清單';
   }
-  if (urls.length > MAX_BATCH_URLS) {
-    return { urls: [], error: '最多只能分析 5 個 URL。' };
+  if ((host === 'x.com' || host === 'twitter.com') && first && second === 'status'
+    && /^\d+$/.test(third || '')) {
+    return 'X 狀態貼文';
   }
-  return { urls, error: '' };
+  return '';
+}
+
+/** 依目前草稿更新單筆類型、批次數量摘要與整理按鈕；只描述內容，不公告也不阻擋提交。 */
+function updateInputHints() {
+  const single = input.value.trim();
+  const kind = urlKind(single);
+  singleTypeHint.textContent = !single ? ''
+    : kind ? `類型：${kind}` : '無法辨識類型，仍可送出，由服務驗證。';
+  const parsed = parseBatchUrls(batchInput.value);
+  const notes = [];
+  if (parsed.duplicates) notes.push(`${parsed.duplicates} 個重複`);
+  if (parsed.blanks) notes.push(`${parsed.blanks} 行空白`);
+  const kinds = new Map();
+  for (const url of parsed.unique) {
+    const label = urlKind(url) || '無法辨識';
+    kinds.set(label, (kinds.get(label) || 0) + 1);
+  }
+  let summary = parsed.unique.length || notes.length ? `${parsed.unique.length} 個網址` : '';
+  if (notes.length) summary += `（${notes.join('、')}）`;
+  if (kinds.size) summary += ` · ${[...kinds].map(([label, count]) => `${label} ${count}`).join('、')}`;
+  if (parsed.unique.length > MAX_BATCH_URLS) summary += '。超過 5 個不重複網址，請刪減後再分析。';
+  batchSummary.textContent = summary;
+  tidyButton.disabled = !(parsed.duplicates || parsed.blanks);
+}
+
+/** 將多行文字拆成去頭尾空白的非空行，保留原順序，不在此去重或截斷。 */
+function pastedLines(text) {
+  return text.split(/\r?\n|\r/).map(line => line.trim()).filter(Boolean);
+}
+
+/** 把網址行附加到既有批次草稿尾端，不改動草稿原有內容。 */
+function appendToBatchDraft(lines) {
+  const draft = batchInput.value.trimEnd();
+  return draft ? `${draft}\n${lines.join('\n')}` : lines.join('\n');
+}
+
+/** 多行內容進入單筆欄時暫存並詢問，取消前不改動任何草稿。 */
+function offerMultilineTransfer(lines) {
+  pendingMultiline = lines;
+  multilineMessage.textContent = `偵測到 ${lines.length} 個網址。要切換到批次分析，並附加到批次草稿嗎？`;
+  multilineError.hidden = true;
+  multilineError.textContent = '';
+  multilinePrompt.hidden = false;
+}
+
+/** 關閉多行轉入提示並捨棄暫存內容，兩份草稿維持原樣。 */
+function closeMultilinePrompt() {
+  pendingMultiline = [];
+  multilinePrompt.hidden = true;
+  multilineMessage.textContent = '';
+}
+
+/**
+ * 只在使用者按下貼上按鈕時讀取剪貼簿；拒絕或不支援時保留草稿並請使用者手動貼上。
+ * 超過欄位容量時提示修正，不讓文字被截斷。
+ */
+async function pasteFromClipboard(target) {
+  let text = '';
+  try {
+    text = await navigator.clipboard.readText();
+  } catch (_error) {
+    setStatus('無法讀取剪貼簿，請在欄位中手動貼上（Ctrl／Cmd + V）。');
+    return;
+  }
+  const lines = pastedLines(text);
+  if (lines.length === 0) {
+    setStatus('剪貼簿沒有可貼上的文字。');
+    return;
+  }
+  if (target === input && lines.length > 1) {
+    offerMultilineTransfer(lines);
+    return;
+  }
+  const value = target === input ? lines[0] : appendToBatchDraft(lines);
+  if (value.length > target.maxLength) {
+    setFieldError(target, target === input ? singleInputError : batchInputError,
+      `內容超過${target === input ? '' : '批次'}欄位上限（${target.maxLength} 字元），請刪減後再貼上。`);
+    target.focus();
+    return;
+  }
+  target.value = value;
+  target.dispatchEvent(new Event('input'));
+  target.focus();
 }
 
 /** 同步欄位錯誤文字與可存取狀態，只在錯誤顯示時加入其描述。 */
@@ -115,7 +255,9 @@ function updateExtractionControls() {
   const locked = activeExtraction !== null || activeBatchRun !== null;
   button.disabled = locked;
   batchButton.disabled = locked;
-  for (const recoveryButton of document.querySelectorAll('.group-recovery .re-analyze')) {
+  retryFailedButton.disabled = locked;
+  for (const recoveryButton of document.querySelectorAll(
+    '.group-recovery .re-analyze, #queue-items [data-action="retry"]')) {
     recoveryButton.disabled = locked;
   }
 }
@@ -143,7 +285,11 @@ function queueStateLabel(state) {
   }[state] || '等待中';
 }
 
-/** 由項目狀態衍生進度及終態，僅由工作台外的狀態區公告批次生命週期。 */
+/**
+ * 由項目狀態衍生進度及終態，僅由工作台外的狀態區公告批次生命週期。
+ * 最近一次批次的成功列提供媒體數與前往結果、失敗列提供重試；重繪時把焦點還原到同一列，
+ * 原操作消失時改落在該列其他可用操作或狀態文字，避免焦點掉回 body。
+ */
 function renderBatchQueue(run) {
   const counts = { pending: 0, running: 0, success: 0, error: 0, stopped: 0 };
   for (const item of run.items) counts[item.state] += 1;
@@ -178,6 +324,12 @@ function renderBatchQueue(run) {
   }
   queueStatus.hidden = false;
   queueProgress.textContent = summary;
+  const focused = document.activeElement;
+  const focusRow = queueItems.contains(focused)
+    ? Array.prototype.indexOf.call(queueItems.children, focused.closest('li')) : -1;
+  const focusAction = focusRow >= 0 ? focused.dataset.action : undefined;
+  const actionable = run === lastBatchRun;
+  const locked = activeExtraction !== null || activeBatchRun !== null;
   /** 清單保留可閱讀的逐項結果，但不另作整份 live announcement。 */
   queueItems.replaceChildren(...run.items.map((item, index) => {
     const row = document.createElement('li');
@@ -188,8 +340,37 @@ function renderBatchQueue(run) {
     url.textContent = `${index + 1}. ${item.url}`;
     const state = document.createElement('strong');
     state.className = 'queue-item-state';
+    state.tabIndex = -1;
     state.textContent = queueStateLabel(item.state);
     row.append(url, state);
+    if (item.state === 'success' && Number.isInteger(item.mediaCount)) {
+      const count = document.createElement('span');
+      count.className = 'queue-item-count';
+      count.textContent = `${item.mediaCount} 個媒體`;
+      row.append(count);
+    }
+    if (actionable && item.state === 'success' && item.group?.root.isConnected) {
+      const groupNumber = Array.prototype.indexOf.call(resultGroups.children, item.group.root) + 1;
+      const goto = document.createElement('button');
+      goto.type = 'button';
+      goto.className = 'text-button';
+      goto.dataset.action = 'goto';
+      goto.textContent = '前往結果';
+      goto.setAttribute('aria-label', `前往結果，第 ${groupNumber} 組`);
+      goto.addEventListener('click', () => showResultGroup(item.group));
+      row.append(goto);
+    }
+    if (actionable && item.state === 'error') {
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'text-button';
+      retry.dataset.action = 'retry';
+      retry.textContent = '重試';
+      retry.disabled = locked;
+      retry.setAttribute('aria-label', `重試佇列第 ${index + 1} 項`);
+      retry.addEventListener('click', () => retryBatchItems([index]));
+      row.append(retry);
+    }
     if (item.errorMessage) {
       const errorMessage = document.createElement('span');
       errorMessage.className = 'queue-item-error';
@@ -198,6 +379,61 @@ function renderBatchQueue(run) {
     }
     return row;
   }));
+  retryFailedButton.hidden = !actionable || activeBatchRun === run || counts.error === 0;
+  retryFailedButton.disabled = locked;
+  if (focusRow >= 0) {
+    const row = queueItems.children[focusRow];
+    const target = row.querySelector(`[data-action="${focusAction}"]:not(:disabled)`)
+      || row.querySelector('[data-action]:not(:disabled)')
+      || row.querySelector('.queue-item-state');
+    target.focus();
+  }
+}
+
+/** 只把指定的失敗列改回等待中並沿用同一循序排程；成功與已停止列不重送，不自動重試。 */
+function retryBatchItems(indices) {
+  const run = lastBatchRun;
+  if (!run || activeExtraction || activeBatchRun) {
+    return;
+  }
+  for (const index of indices) {
+    const item = run.items[index];
+    if (item.state === 'error') {
+      item.state = 'pending';
+      delete item.errorMessage;
+    }
+  }
+  runBatch(run);
+}
+
+/** 從佇列成功列定位到對應群組：設為目前組並聚焦標題，不重新分析；平滑捲動遵守減少動態偏好。 */
+function showResultGroup(group) {
+  activeResultGroupIndex = Array.prototype.indexOf.call(resultGroups.children, group.root);
+  viewer.close(false);
+  const heading = group.root.querySelector('.results-heading h2');
+  heading.tabIndex = -1;
+  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  group.root.scrollIntoView({ block: 'start', inline: 'start', behavior: reduce ? 'auto' : 'smooth' });
+  heading.focus({ preventScroll: true });
+  updateResultGroupNavigation();
+}
+
+/** 找出原佇列中排在此項之後、仍在頁面上的第一個成功群組，作為補回結果的插入位置。 */
+function nextBatchResultRoot(run, index) {
+  return run.items.slice(index + 1).find(item => item.group?.root.isConnected)?.group.root ?? null;
+}
+
+/** 群組插入後依 DOM 順序原地更新各群組名稱中的組號，不重建內容以保留選取與傳輸。 */
+function renumberResultGroups() {
+  Array.prototype.forEach.call(resultGroups.children, (root, index) => {
+    const label = `第 ${index + 1} 組`;
+    for (const element of root.querySelectorAll('[aria-label]')) {
+      element.setAttribute('aria-label', element.getAttribute('aria-label').replace(/第 \d+ 組/, label));
+    }
+    for (const element of root.querySelectorAll('.visually-hidden')) {
+      element.textContent = element.textContent.replace(/第 \d+ 組/, label);
+    }
+  });
 }
 
 /** 將目前 run 所有尚未開始的 queue item 安全標記為已停止。 */
@@ -236,9 +472,10 @@ async function requestExtraction(url) {
   }
 }
 
-/** 切換單筆或批次輸入面板，並保留另一面板既有文字。 */
+/** 切換單筆或批次輸入面板，並保留另一面板既有文字；未確認的多行轉入提示隨切換捨棄。 */
 function setAnalysisMode(mode) {
   const single = mode === 'single';
+  closeMultilinePrompt();
   singleModeButton.setAttribute('aria-pressed', String(single));
   batchModeButton.setAttribute('aria-pressed', String(!single));
   singleInputPanel.hidden = !single;
@@ -248,7 +485,7 @@ function setAnalysisMode(mode) {
   (single ? input : batchInput).focus();
 }
 
-/** 依序執行已解析的批次 URL，並保留每筆獨立生命週期與結果。 */
+/** 解析批次欄位並建立新佇列；整批驗證失敗時只標示欄位，不送出任何請求。 */
 async function analyzeBatch() {
   if (activeExtraction || activeBatchRun) {
     return;
@@ -261,11 +498,18 @@ async function analyzeBatch() {
     return;
   }
   setFieldError(batchInput, batchInputError, '');
-  const run = {
-    generation: ++extractionGeneration,
-    stopped: false,
-    items: parsed.urls.map(url => ({ url, state: 'pending' })),
-  };
+  const run = { generation: 0, stopped: false, items: parsed.urls.map(url => ({ url, state: 'pending' })) };
+  lastBatchRun = run;
+  await runBatch(run);
+}
+
+/**
+ * 依原佇列順序循序執行所有等待中的項目，首輪與重試共用；每筆保留獨立生命週期與結果。
+ * 成功結果插在原佇列較後項目的群組之前，使補回的群組維持原順序。
+ */
+async function runBatch(run) {
+  run.generation = ++extractionGeneration;
+  run.stopped = false;
   activeBatchRun = run;
   updateExtractionControls();
   stopBatchButton.hidden = false;
@@ -273,13 +517,16 @@ async function analyzeBatch() {
   renderBatchQueue(run);
   setAnalysisLoading(true);
   try {
-    for (const item of run.items) {
+    for (const [index, item] of run.items.entries()) {
       if (!isCurrentBatchRun(run)) {
         return;
       }
       if (run.stopped) {
         stopPendingBatchItems(run);
         break;
+      }
+      if (item.state !== 'pending') {
+        continue;
       }
       item.state = 'running';
       renderBatchQueue(run);
@@ -290,7 +537,8 @@ async function analyzeBatch() {
         }
         if (payload) {
           item.state = 'success';
-          renderResults(payload);
+          item.mediaCount = payload.media.length;
+          item.group = renderResults(payload, false, null, nextBatchResultRoot(run, index));
         } else {
           item.state = 'error';
         }
@@ -315,6 +563,8 @@ async function analyzeBatch() {
       activeBatchRun = null;
       stopBatchButton.hidden = true;
       updateExtractionControls();
+      // 結束後重繪一次以顯示重試與前往結果；相同終態不會重複公告。
+      renderBatchQueue(run);
     }
   }
 }
@@ -350,9 +600,13 @@ function setStatus(message, state = 'info', canReanalyze = false) {
   }
 }
 
-/** 清除全部結果群組與其預覽及下載工作，供單筆分析取代舊結果使用。 */
+/** 清除全部結果群組與其預覽及下載工作，供單筆分析取代舊結果使用；舊批次的定位與重試入口同時失效。 */
 function clearResults() {
   viewer.close();
+  // 舊批次的群組即將移除，前往結果與重試入口一併失效。
+  lastBatchRun = null;
+  for (const action of queueItems.querySelectorAll('[data-action]')) action.remove();
+  retryFailedButton.hidden = true;
   for (const run of activeDownloadRuns) {
     stopDownloadRun(run);
   }
@@ -363,19 +617,93 @@ function clearResults() {
   updateResultGroupNavigation();
 }
 
-/** 依可見結果群組數量更新水平導覽按鈕與目前位置公告。 */
+/** 依可見結果群組數量更新水平導覽按鈕與目前位置公告；目前組可能改變，順帶同步固定操作列。 */
 function updateResultGroupNavigation() {
   const groups = [...resultGroups.querySelectorAll('.result-group')];
   const total = groups.length;
   resultGroupNavigation.hidden = total < 2;
   if (total < 2) {
     resultGroupPosition.textContent = total ? '第 1/1 組' : '';
+  } else {
+    activeResultGroupIndex = Math.min(Math.max(activeResultGroupIndex, 0), total - 1);
+    resultGroupPosition.textContent = `第 ${activeResultGroupIndex + 1}/${total} 組`;
+    previousResultGroupButton.disabled = activeResultGroupIndex === 0;
+    nextResultGroupButton.disabled = activeResultGroupIndex === total - 1;
+  }
+  updateQuickActions();
+}
+
+/**
+ * 依目前群組同步唯一的固定操作列；只鏡像群組既有選取與下載狀態，
+ * 不另建下載工作，也刻意不設 live region，公告仍由群組內原有狀態區負責。
+ * 列隱藏時若焦點在列內，交還給該組最近操作的卡片控制項，避免焦點掉回 body；
+ * 列出現時若蓋住目前焦點，依 scroll-padding 把焦點捲到列上方。
+ */
+function updateQuickActions() {
+  const root = resultGroups.children[activeResultGroupIndex];
+  const group = root ? groupsByRoot.get(root) : null;
+  const run = group?.downloadRun;
+  const selected = group ? group.selectedIndices.size : 0;
+  if (!group || results.hidden || !resultsInView || (selected === 0 && !run)) {
+    const hadFocus = quickActions.contains(document.activeElement);
+    quickActions.hidden = true;
+    if (hadFocus) {
+      const target = group?.lastCardControl?.isConnected
+        ? group.lastCardControl
+        : group?.root.querySelector('.media-selection');
+      target?.focus();
+    }
     return;
   }
-  activeResultGroupIndex = Math.min(Math.max(activeResultGroupIndex, 0), total - 1);
-  resultGroupPosition.textContent = `第 ${activeResultGroupIndex + 1}/${total} 組`;
-  previousResultGroupButton.disabled = activeResultGroupIndex === 0;
-  nextResultGroupButton.disabled = activeResultGroupIndex === total - 1;
+  const groupNumber = activeResultGroupIndex + 1;
+  let progress = `已選 ${selected} / ${group.payload.media.length}`;
+  if (run?.mode === 'folder') {
+    progress = run.directory
+      ? `已儲存 ${run.started} / ${run.total}，失敗 ${run.unavailable}`
+      : '正在選擇資料夾';
+  } else if (run) {
+    progress = `已啟動 ${run.started} / ${run.total}`;
+  }
+  quickSummary.textContent = `第 ${groupNumber} 組 · ${progress}`;
+  quickClear.setAttribute('aria-label', `取消選取，第 ${groupNumber} 組`);
+  quickDownload.setAttribute('aria-label', `下載已選項目，第 ${groupNumber} 組`);
+  quickStop.setAttribute('aria-label', `停止第 ${groupNumber} 組下載`);
+  // 以 aria-disabled 取代 disabled，執行中仍保留鍵盤焦點；實際防重入由 downloadSelectedMedia 負責。
+  quickDownload.setAttribute('aria-disabled', String(selected === 0 || Boolean(run)));
+  quickStop.setAttribute('aria-disabled', String(group.stopDownloadButton.disabled));
+  if (group.stopDownloadButton.hidden && document.activeElement === quickStop) quickDownload.focus();
+  quickStop.hidden = group.stopDownloadButton.hidden;
+  const appearing = quickActions.hidden;
+  quickActions.hidden = false;
+  // 只在列出現當下同步校正一次：之後列高變化不再把使用者已捲走的頁面拉回焦點。
+  if (appearing) {
+    document.documentElement.style.setProperty('--quick-actions-height', `${quickActions.offsetHeight}px`);
+    const focused = document.activeElement;
+    if (results.contains(focused) && !quickActions.contains(focused)
+      && focused.getBoundingClientRect().bottom > quickActions.getBoundingClientRect().top) {
+      focused.scrollIntoView({ block: 'nearest' });
+    }
+  }
+}
+
+/** 取得固定操作列目前代表的群組；列隱藏或已無結果時回傳 null。 */
+function quickActionsGroup() {
+  const root = resultGroups.children[activeResultGroupIndex];
+  return quickActions.hidden || !root ? null : groupsByRoot.get(root);
+}
+
+/** 點擊或鍵盤進入某組時將其設為目前組，並記住最近操作的卡片控制項供焦點還原。 */
+function focusResultGroup(event) {
+  const root = event.target.closest('.result-group');
+  if (!root) return;
+  const group = groupsByRoot.get(root);
+  if (event.type === 'focusin' && event.target.closest('.media-card')) group.lastCardControl = event.target;
+  const index = Array.prototype.indexOf.call(resultGroups.children, root);
+  if (index !== activeResultGroupIndex) {
+    activeResultGroupIndex = index;
+    viewer.close(false);
+    updateResultGroupNavigation();
+  }
 }
 
 /** 捲動至相鄰群組，由軌道 CSS 依使用者動態偏好決定是否平滑。 */
@@ -467,7 +795,7 @@ function mediaFormat(filename) {
   return extension && /^[a-z0-9]+$/i.test(extension) ? extension.toUpperCase() : '';
 }
 
-/** 建立只包含有效 application-owned 資訊的結構化媒體 metadata。 */
+/** 建立只包含有效 application-owned 資訊的結構化媒體 metadata；檔名由卡片單一節點呈現，不在此重複。 */
 function createMediaMetadata(media, index, payload) {
   const list = document.createElement('dl');
   list.className = 'media-metadata';
@@ -488,7 +816,6 @@ function createMediaMetadata(media, index, payload) {
   addRow('長度', formatDuration(media.duration));
   addRow('平台', payload.platform === 'instagram' ? 'Instagram' : payload.platform === 'x' ? 'X' : '');
   addRow('作者', payload.author);
-  addRow('檔名', media.filename);
   return list;
 }
 
@@ -512,15 +839,17 @@ async function copyFilename(filename, button) {
   copyFeedbackStates.set(button, { message, timer });
 }
 
-/** Create a local visual fallback for media without a raster preview. */
-function createFallbackTile(media) {
+/** 依證據建立本機回退圖塊：沒有預覽來源時標示沒有縮圖，用盡重試才標示預覽載入失敗。 */
+function createFallbackTile(media, failed = false) {
   const fallback = document.createElement('div');
   fallback.className = 'fallback-tile';
   const text = document.createElement('div');
   const title = document.createElement('strong');
   title.textContent = media.media_type === 'video' ? '影片' : '媒體';
   const detail = document.createElement('span');
-  detail.textContent = '找不到預覽。請下載原始檔案。';
+  detail.textContent = failed
+    ? '預覽載入失敗，仍可檢視或下載原始檔案。'
+    : '沒有縮圖，仍可檢視或下載原始檔案。';
   text.append(title, detail);
   fallback.append(text);
   return fallback;
@@ -538,12 +867,13 @@ function isCurrentPreviewEntry(entry) {
   );
 }
 
-/** 只替換失敗預覽，保留同卡片的選取控制、焦點與媒體資訊。 */
+/** 只替換失敗預覽並標示預覽失敗，保留同卡片的選取控制、焦點與媒體資訊。 */
 function replacePreviewWithFallback(entry) {
   if (!isCurrentPreviewEntry(entry)) {
     return;
   }
-  entry.image.replaceWith(createFallbackTile({ media_type: entry.mediaType }));
+  entry.visual.dataset.previewState = 'failed';
+  entry.image.replaceWith(createFallbackTile({ media_type: entry.mediaType }, true));
 }
 
 /** Queue one retry after the minimum delay advertised by local rate limits. */
@@ -559,10 +889,13 @@ function schedulePreviewRetry(entry) {
   previewRetryTimers.add(timer);
 }
 
-/** Finish one preview attempt and advance the bounded queue. */
+/** 完成一次預覽嘗試並推進有界佇列；成功即解除骨架，失敗在重試延遲期間維持排隊狀態。 */
 function completePreviewAttempt(entry, loaded) {
   if (!isCurrentPreviewEntry(entry)) {
     return;
+  }
+  if (loaded) {
+    entry.visual.dataset.previewState = 'loaded';
   }
   if (activePreview !== entry) {
     if (!loaded) {
@@ -598,20 +931,30 @@ function pumpPreviewQueue() {
   entry.image.src = entry.url;
 }
 
-/** 建立來源順序卡片，讓選取與操作依項目及群組編號命名。 */
+/**
+ * 建立來源順序卡片，讓選取與操作依項目及群組編號命名。
+ * 資訊放在預覽下方避免遮圖；縮圖點擊沿用檢視按鈕作為入口與焦點返回點，
+ * 刻意不讓縮圖成為第二個 Tab 停靠點，鍵盤使用者仍走可見的「檢視」按鈕。
+ */
 function renderMediaCard(group, media, index, groupNumber) {
   const card = document.createElement('article');
   card.className = 'media-card';
 
   const visual = document.createElement('div');
   visual.className = 'media-visual';
+  // 預覽狀態只依既有資料與佇列結果判斷，不為此另送請求。
   if (media.preview_url === LOCAL_PREVIEW_URL) {
     const image = document.createElement('img');
     image.src = LOCAL_PREVIEW_URL;
     image.alt = `${media.media_type === 'video' ? '影片' : '圖片'} ${index + 1} 預覽`;
     image.dataset.mediaType = media.media_type;
-    visual.append(image);
+    const note = document.createElement('span');
+    note.className = 'preview-note';
+    note.textContent = '沒有縮圖';
+    visual.dataset.previewState = 'none';
+    visual.append(image, note);
   } else if (media.preview_url) {
+    visual.dataset.previewState = 'queued';
     const image = document.createElement('img');
     image.alt = `${media.media_type === 'video' ? '影片' : '圖片'} ${index + 1} 預覽`;
     image.dataset.mediaType = media.media_type;
@@ -630,11 +973,9 @@ function renderMediaCard(group, media, index, groupNumber) {
     image.addEventListener('error', () => completePreviewAttempt(entry, false));
     previewQueue.push(entry);
   } else {
+    visual.dataset.previewState = 'none';
     visual.append(createFallbackTile(media));
   }
-
-  const metadata = createMediaMetadata(media, index, group.payload);
-  visual.append(metadata);
 
   const selectionLabel = document.createElement('label');
   selectionLabel.className = 'media-selection-label';
@@ -658,6 +999,8 @@ function renderMediaCard(group, media, index, groupNumber) {
 
   const body = document.createElement('div');
   body.className = 'media-body';
+  const fileRow = document.createElement('div');
+  fileRow.className = 'media-file-row';
   const filename = document.createElement('p');
   filename.className = 'media-filename';
   filename.textContent = media.filename;
@@ -682,7 +1025,15 @@ function renderMediaCard(group, media, index, groupNumber) {
   viewButton.textContent = '檢視';
   viewButton.setAttribute('aria-label', `檢視項目 ${String(index + 1).padStart(2, '0')}，第 ${groupNumber} 組`);
   viewButton.addEventListener('click', () => viewer.open(group, index, viewButton));
-  body.append(filename, viewButton, copyButton, copyFeedback, downloadButton);
+  /** 勾選標籤保留原生切換，其餘縮圖區域等同按下可見的檢視按鈕。 */
+  visual.addEventListener('click', event => {
+    if (!event.target.closest('.media-selection-label')) viewer.open(group, index, viewButton);
+  });
+  const actions = document.createElement('div');
+  actions.className = 'media-actions';
+  actions.append(viewButton, downloadButton);
+  fileRow.append(filename, copyButton, copyFeedback);
+  body.append(fileRow, createMediaMetadata(media, index, group.payload), actions);
   card.append(visual, body);
   return card;
 }
@@ -740,7 +1091,25 @@ function createSelectionToolbar(group, groupNumber) {
       stopDownload.disabled = true;
     }
   });
-  toolbar.append(summary, downloadSelected, stopDownload, downloadSummary, downloadDetail, downloadProgress);
+  const failureBox = document.createElement('div');
+  failureBox.className = 'download-failures';
+  failureBox.hidden = true;
+  const failureTitle = document.createElement('p');
+  failureTitle.textContent = '上次選取下載未完成的項目：';
+  const failureList = document.createElement('ul');
+  const retryFailures = document.createElement('button');
+  retryFailures.type = 'button';
+  retryFailures.setAttribute('aria-label', `重試失敗項目，第 ${groupNumber} 組`);
+  /** 以失敗快照開始新批次，不改動使用者目前的勾選。 */
+  retryFailures.addEventListener('click', () => {
+    downloadSelectedMedia(group, group.downloadFailures.filter(item => !item.expired).map(item => item.index));
+  });
+  failureBox.append(failureTitle, failureList, retryFailures);
+  toolbar.append(summary, downloadSelected, stopDownload, downloadSummary, downloadDetail, downloadProgress, failureBox);
+  group.downloadFailures = [];
+  group.failureBox = failureBox;
+  group.failureList = failureList;
+  group.retryFailuresButton = retryFailures;
   group.selectionSummary = summary;
   group.downloadSelectedButton = downloadSelected;
   group.downloadSummary = downloadSummary;
@@ -762,15 +1131,17 @@ function setGroupError(group, message) {
   group.error.hidden = false;
 }
 
-/** 以群組本地的媒體索引集合更新選取控制項狀態。 */
+/** 以群組本地的媒體索引集合更新選取控制項狀態，並讓固定操作列跟著反映同一份選取。 */
 function updateSelectionUi(group) {
   viewer.sync(group);
   const selected = group.selectedIndices.size;
   group.selectionSummary.textContent = `${selected} / ${group.payload.media.length} 已選取`;
   group.downloadSelectedButton.disabled = selected === 0 || Boolean(group.downloadRun);
+  group.retryFailuresButton.disabled = Boolean(group.downloadRun);
   for (const checkbox of group.root.querySelectorAll('.media-selection')) {
     checkbox.checked = group.selectedIndices.has(Number(checkbox.dataset.mediaIndex));
   }
+  updateQuickActions();
 }
 
 /** 以媒體 predicate 取代單一結果群組的完整選取集合。 */
@@ -794,12 +1165,10 @@ async function preflightDownload(media, signal) {
   }
 }
 
-/** 在預檢成功後啟動原生下載；受控批次失效時不再建立連結。 */
-async function preflightAndStartDownload(media, run = null) {
-  await preflightDownload(media, run?.controller?.signal);
-  if (run) {
-    assertDownloadActive(run);
-  }
+/** 在預檢成功後啟動原生下載；呼叫端的 assertActive 在交接前確認工作仍有效，失效時不再建立連結。 */
+async function preflightAndStartDownload(media, signal = undefined, assertActive = () => {}) {
+  await preflightDownload(media, signal);
+  assertActive();
   const anchor = document.createElement('a');
   anchor.href = media.download_url;
   anchor.download = media.filename || 'media-file';
@@ -964,18 +1333,26 @@ async function downloadToFolder(run, media) {
   }
 }
 
-/** 依能力選擇資料夾或原生模式，固定快照、來源順序與群組狀態。 */
-async function downloadSelectedMedia(group) {
+/**
+ * 依能力選擇資料夾或原生模式，固定快照、來源順序與群組狀態；計數放在 run 上供固定操作列讀取。
+ * 傳入 retryIndices 時只處理該失敗快照而不讀勾選。批次結束後記下確定失敗的項目索引與原因，
+ * 已啟動、已儲存、停止時進行中及未處理的項目都不列入；取消選資料夾則保留前次清單。
+ */
+async function downloadSelectedMedia(group, retryIndices = null) {
   if (group.downloadRun) {
     return;
   }
-  const selectedMedia = group.payload.media.filter((_media, index) => group.selectedIndices.has(index));
+  const indices = retryIndices
+    ?? group.payload.media.flatMap((_media, index) => (group.selectedIndices.has(index) ? [index] : []));
+  const selectedMedia = indices.map(index => group.payload.media[index]);
+  const failures = [];
   if (selectedMedia.length === 0) {
     return;
   }
   const run = {
     group, stopped: false, fatal: false, names: new Set(), directory: null,
-    index: 0, total: selectedMedia.length, lastProgressUpdate: 0,
+    index: 0, total: selectedMedia.length, lastProgressUpdate: 0, started: 0, unavailable: 0,
+    mode: supportsFolderDownloads() ? 'folder' : 'native',
     controller: typeof AbortController === 'function' ? new AbortController() : null,
   };
   group.downloadRun = run;
@@ -983,35 +1360,35 @@ async function downloadSelectedMedia(group) {
   setGroupStatus(group, '');
   group.downloadSummary.dataset.state = 'info';
   updateSelectionUi(group);
-  let started = 0;
-  let unavailable = 0;
   let needsRecovery = false;
   try {
-    if (supportsFolderDownloads()) {
+    if (run.mode === 'folder') {
       group.downloadSummary.textContent = '正在選擇資料夾...';
       // 必須在點擊的使用者啟動期間呼叫 picker，不得先 await 預檢。
       run.directory = await window.showDirectoryPicker({ mode: 'readwrite' });
       assertDownloadActive(run);
       group.stopDownloadButton.hidden = false;
       group.stopDownloadButton.disabled = false;
+      updateQuickActions();
     }
     for (const [index, media] of selectedMedia.entries()) {
       assertDownloadActive(run);
       run.index = index;
       if (run.directory) {
-        group.downloadSummary.textContent = `資料夾模式：已儲存 ${started} / ${selectedMedia.length}，失敗 ${unavailable}。`;
+        group.downloadSummary.textContent = `資料夾模式：已儲存 ${run.started} / ${selectedMedia.length}，失敗 ${run.unavailable}。`;
       }
       try {
         if (run.directory) {
           await downloadToFolder(run, media);
         } else {
-          await preflightAndStartDownload(media, run);
+          await preflightAndStartDownload(media, run.controller?.signal, () => assertDownloadActive(run));
         }
-        started += 1;
+        run.started += 1;
         assertDownloadActive(run);
         group.downloadSummary.textContent = run.directory
-          ? `已儲存 ${started} / ${selectedMedia.length}，失敗 ${unavailable}。`
-          : `${started} / ${selectedMedia.length} 個下載已啟動。`;
+          ? `已儲存 ${run.started} / ${selectedMedia.length}，失敗 ${run.unavailable}。`
+          : `${run.started} / ${selectedMedia.length} 個下載已啟動。`;
+        updateQuickActions();
         if (!run.directory) {
           await new Promise(resolve => window.setTimeout(resolve, BATCH_DOWNLOAD_DELAY_MS));
         }
@@ -1019,8 +1396,12 @@ async function downloadSelectedMedia(group) {
         if (run.stopped) {
           break;
         }
-        unavailable += 1;
-        needsRecovery ||= error.code === 'token_expired' || error.code === 'token_not_found';
+        run.unavailable += 1;
+        updateQuickActions();
+        const expired = error.code === 'token_expired' || error.code === 'token_not_found';
+        failures.push({ index: indices[index], filename: media.filename, expired });
+        if (expired) markItemExpired(group, indices[index]);
+        needsRecovery ||= expired;
         if (run.fatal) {
           break;
         }
@@ -1028,15 +1409,15 @@ async function downloadSelectedMedia(group) {
     }
     assertDownloadActive(run);
     const summary = run.directory
-      ? `已儲存 ${started} / ${selectedMedia.length}，失敗 ${unavailable}，未處理 ${selectedMedia.length - started - unavailable}。${unavailable ? '可能留下空白檔案。' : ''}`
-      : `${started} 個下載已開始，${unavailable} 個無法啟動。${selectedMedia.length > 1 ? '瀏覽器可能需要允許多檔下載。' : ''}儲存位置及詢問依瀏覽器設定，實際進度請查看瀏覽器下載。`;
+      ? `已儲存 ${run.started} / ${selectedMedia.length}，失敗 ${run.unavailable}，未處理 ${selectedMedia.length - run.started - run.unavailable}。${run.unavailable ? '可能留下空白檔案。' : ''}`
+      : `${run.started} 個下載已開始，${run.unavailable} 個無法啟動。${selectedMedia.length > 1 ? '瀏覽器可能需要允許多檔下載。' : ''}儲存位置及詢問依瀏覽器設定，實際進度請查看瀏覽器下載。`;
     group.downloadSummary.textContent = summary;
-    group.downloadSummary.dataset.state = unavailable ? 'error' : 'success';
+    group.downloadSummary.dataset.state = run.unavailable ? 'error' : 'success';
   } catch (error) {
     if (group.downloadRun === run && group.root.isConnected) {
       group.downloadSummary.textContent = error.name === 'AbortError'
         ? run.directory
-          ? `已停止下載。已儲存 ${started}，失敗 ${unavailable}，未處理 ${selectedMedia.length - started - unavailable}。可能留下空白檔案。`
+          ? `已停止下載。已儲存 ${run.started}，失敗 ${run.unavailable}，未處理 ${selectedMedia.length - run.started - run.unavailable}。可能留下空白檔案。`
           : '已停止下載，未繼續啟動項目。'
         : '無法使用所選資料夾，請檢查瀏覽器權限後重試。';
     }
@@ -1048,6 +1429,9 @@ async function downloadSelectedMedia(group) {
         if (needsRecovery) {
           offerGroupRecovery(group);
         }
+        if (run.mode === 'native' || run.directory) {
+          renderDownloadFailures(group, failures);
+        }
         group.stopDownloadButton.hidden = true;
         group.downloadProgress.hidden = true;
         group.downloadDetail.textContent = '';
@@ -1055,6 +1439,36 @@ async function downloadSelectedMedia(group) {
       }
     }
   }
+}
+
+/** 顯示最近一次選取下載的確定失敗項目；只有非過期項目可重試，過期項目引導重新分析整組。 */
+function renderDownloadFailures(group, failures) {
+  group.downloadFailures = failures;
+  group.failureBox.hidden = failures.length === 0;
+  group.failureList.replaceChildren(...failures.map(item => {
+    const row = document.createElement('li');
+    row.textContent = `項目 ${String(item.index + 1).padStart(2, '0')} · ${item.filename}：${
+      item.expired ? '下載參照已過期，請重新分析此組。' : '無法完成，可重試。'}`;
+    return row;
+  }));
+  const retryable = failures.filter(item => !item.expired).length;
+  group.retryFailuresButton.hidden = retryable === 0;
+  group.retryFailuresButton.textContent = `重試失敗項目（${retryable}）`;
+}
+
+/** 只在下載或檢視明確回報參照過期時標示該項，不推論其他項目；同時提供群組復原入口。 */
+function markItemExpired(group, index) {
+  const card = group.root.querySelectorAll('.media-card')[index];
+  if (!card) return;
+  card.dataset.reference = 'expired';
+  let note = card.querySelector('.media-state');
+  if (!note) {
+    note = document.createElement('p');
+    note.className = 'media-state';
+    card.querySelector('.media-body').prepend(note);
+  }
+  note.textContent = '下載參照已過期，請重新分析此組。';
+  offerGroupRecovery(group);
 }
 
 /** 依結果群組編號命名安全 token 復原操作，不更動復原流程。 */
@@ -1110,8 +1524,11 @@ function replaceResultGroup(group, payload) {
   renderResults(payload, false, group);
 }
 
-/** 建立或原地更新一個獨立結果群組，並選擇性保留單筆流程的既有 DOM ID。 */
-function renderResults(payload, isSingleResult = false, existingGroup = null) {
+/**
+ * 建立或原地更新一個獨立結果群組，並選擇性保留單筆流程的既有 DOM ID。
+ * 指定 beforeRoot 時插在該群組之前並更新後續組號，目前組維持同一群組且不跳動畫面。
+ */
+function renderResults(payload, isSingleResult = false, existingGroup = null, beforeRoot = null) {
   if (existingGroup) viewer.invalidate(existingGroup);
   const root = existingGroup?.root || document.createElement('section');
   const group = existingGroup || {
@@ -1120,6 +1537,7 @@ function renderResults(payload, isSingleResult = false, existingGroup = null) {
     generation: 0,
     recoveryGeneration: 0,
   };
+  groupsByRoot.set(root, group);
   if (existingGroup) {
     if (group.downloadRun) {
       stopDownloadRun(group.downloadRun);
@@ -1152,7 +1570,9 @@ function renderResults(payload, isSingleResult = false, existingGroup = null) {
   sourceLink.textContent = '開啟原始內容（新分頁）';
   const groupNumber = existingGroup
     ? Array.from(resultGroups.children).indexOf(root) + 1
-    : resultGroups.children.length + 1;
+    : beforeRoot
+      ? Array.from(resultGroups.children).indexOf(beforeRoot) + 1
+      : resultGroups.children.length + 1;
   const headingGroup = document.createElement('span');
   headingGroup.className = 'visually-hidden';
   headingGroup.textContent = ` 第 ${groupNumber} 組`;
@@ -1161,7 +1581,8 @@ function renderResults(payload, isSingleResult = false, existingGroup = null) {
   sourceLink.href = payload.post_url;
   const resultsSummary = document.createElement('p');
   resultsSummary.className = 'results-summary';
-  resultsSummary.textContent = `${payload.media.length} 個媒體項目已準備就緒`;
+  const imageCount = payload.media.filter(media => media.media_type === 'image').length;
+  resultsSummary.textContent = `${payload.media.length} 個媒體項目已準備就緒：圖片 ${imageCount}、影片 ${payload.media.length - imageCount}`;
   const unavailableWarning = document.createElement('p');
   unavailableWarning.className = 'warning';
   unavailableWarning.setAttribute('role', 'status');
@@ -1201,7 +1622,16 @@ function renderResults(payload, isSingleResult = false, existingGroup = null) {
     unavailableWarning.hidden = true;
   }
   if (!existingGroup) {
-    resultGroups.append(root);
+    const current = resultGroups.children[activeResultGroupIndex];
+    resultGroups.insertBefore(root, beforeRoot);
+    if (beforeRoot) {
+      renumberResultGroups();
+      activeResultGroupIndex = Array.from(resultGroups.children).indexOf(current);
+      resultGroups.scrollBy({
+        left: current.getBoundingClientRect().left - resultGroups.getBoundingClientRect().left,
+        behavior: 'instant',
+      });
+    }
   }
   results.hidden = false;
   updateResultGroupNavigation();
@@ -1280,7 +1710,7 @@ async function downloadMedia(group, media, downloadButton) {
       setGroupStatus(group, '無法啟動下載。', 'error');
       setGroupError(group, error.message || '無法完成下載。');
       setStatus(error.message || '無法完成下載。', 'error');
-      offerGroupRecovery(group);
+      markItemExpired(group, group.payload.media.indexOf(media));
     } else {
       setGroupStatus(group, '無法啟動下載。', 'error');
       setGroupError(group, error.message || '無法完成下載。');
@@ -1288,6 +1718,51 @@ async function downloadMedia(group, media, downloadButton) {
     }
   } finally {
     downloadButton.disabled = false;
+  }
+}
+
+/**
+ * 清空兩份草稿、佇列、結果與選取。分析或下載進行中先請使用者確認；確認後讓分析與佇列版本失效、
+ * 停止待辦與可控制的資料夾下載。執行中的擷取仍保留全頁互斥直到完成，其晚到結果會被丟棄；
+ * 已交給瀏覽器的原生下載無法撤回，因此提醒文字不作此承諾。
+ */
+function clearWorkspace() {
+  const busy = activeExtraction !== null || activeBatchRun !== null || activeDownloadRuns.size > 0;
+  if (busy && !window.confirm('分析或下載仍在進行。清空會停止尚未開始的分析與可控制的資料夾下載，並丟棄稍後回傳的結果；已交給瀏覽器的下載不會被撤回。確定要清空嗎？')) {
+    return;
+  }
+  extractionGeneration += 1;
+  if (activeBatchRun) {
+    activeBatchRun.stopped = true;
+    activeBatchRun = null;
+  }
+  stopBatchButton.hidden = true;
+  clearResults();
+  queueItems.replaceChildren();
+  queueProgress.textContent = '';
+  queueStatus.hidden = true;
+  closeMultilinePrompt();
+  input.value = '';
+  batchInput.value = '';
+  setFieldError(input, singleInputError, '');
+  setFieldError(batchInput, batchInputError, '');
+  updateInputHints();
+  setAnalysisLoading(false);
+  updateExtractionControls();
+  setStatus('已清空工作區。');
+  (input.disabled ? batchInput : input).focus();
+}
+
+/**
+ * 立即在本頁套用外觀或排列偏好，只改根元素屬性，不重建卡片或中斷工作。
+ * 本機儲存受阻時只影響下次開頁，目前頁面照常切換。
+ */
+function savePreference(name, value) {
+  document.documentElement.dataset[name] = value;
+  try {
+    window.localStorage.setItem(`sns-media-list.${name}`, value);
+  } catch (_error) {
+    // 瀏覽器拒絕本機儲存時只在本頁生效。
   }
 }
 
@@ -1306,21 +1781,115 @@ input.addEventListener('invalid', () => {
 /** 只清除已修正的錯誤，不在首次輸入或每次按鍵時新增錯誤公告。 */
 input.addEventListener('input', () => {
   if (input.validity.valid) setFieldError(input, singleInputError, '');
+  updateInputHints();
 });
 /** 批次輸入有效後清除欄位錯誤，仍需使用者明確啟動分析。 */
 batchInput.addEventListener('input', () => {
   if (!batchInputError.hidden && !parseBatchUrls(batchInput.value).error) {
     setFieldError(batchInput, batchInputError, '');
   }
+  updateInputHints();
+});
+/** 單行欄位會吃掉換行，必須在瀏覽器插入前辨識多行並改為詢問；單行過長也不交給原生截斷。 */
+input.addEventListener('paste', event => {
+  const text = event.clipboardData?.getData('text') ?? '';
+  const lines = pastedLines(text);
+  if (lines.length > 1) {
+    event.preventDefault();
+    offerMultilineTransfer(lines);
+  } else if (text.trim().length > input.maxLength) {
+    event.preventDefault();
+    setFieldError(input, singleInputError, `內容超過欄位上限（${input.maxLength} 字元），請刪減後再貼上。`);
+  }
+});
+/** 批次欄位依貼上後的實際長度檢查容量，避免 maxlength 靜默截斷。 */
+batchInput.addEventListener('paste', event => {
+  const text = event.clipboardData?.getData('text') ?? '';
+  const length = batchInput.value.length - (batchInput.selectionEnd - batchInput.selectionStart) + text.length;
+  if (length > batchInput.maxLength) {
+    event.preventDefault();
+    setFieldError(batchInput, batchInputError,
+      `內容超過批次欄位上限（${batchInput.maxLength} 字元），請刪減後再貼上。`);
+  }
+});
+/** Ctrl／Cmd + Enter 等同按下開始批次分析；忽略輸入法組字、按住重複與忙碌狀態，普通 Enter 保留換行。 */
+batchInput.addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey)
+    || event.isComposing || event.keyCode === 229) {
+    return;
+  }
+  event.preventDefault();
+  if (event.repeat || batchButton.disabled) return;
+  analyzeBatch();
+});
+singlePasteButton.addEventListener('click', () => pasteFromClipboard(input));
+clearWorkspaceButton.addEventListener('click', clearWorkspace);
+themeSelect.value = document.documentElement.dataset.theme;
+densitySelect.value = document.documentElement.dataset.density;
+themeSelect.addEventListener('change', () => savePreference('theme', themeSelect.value));
+densitySelect.addEventListener('change', () => savePreference('density', densitySelect.value));
+batchPasteButton.addEventListener('click', () => pasteFromClipboard(batchInput));
+/** 整理只移除空白行與重複網址並保留首筆，不截斷超量內容。 */
+tidyButton.addEventListener('click', () => {
+  batchInput.value = parseBatchUrls(batchInput.value).unique.join('\n');
+  batchInput.dispatchEvent(new Event('input'));
+  batchInput.focus();
+});
+/** 確認後才切換並附加；超過容量時保留提示與兩份草稿，請使用者修正。 */
+multilineConfirm.addEventListener('click', () => {
+  const value = appendToBatchDraft(pendingMultiline);
+  if (value.length > batchInput.maxLength) {
+    multilineError.textContent = `加入後會超過批次欄位上限（${batchInput.maxLength} 字元），請先刪減批次草稿或改貼較少網址。`;
+    multilineError.hidden = false;
+    return;
+  }
+  batchInput.value = value;
+  closeMultilinePrompt();
+  setAnalysisMode('batch');
+  batchInput.dispatchEvent(new Event('input'));
+});
+multilineCancel.addEventListener('click', () => {
+  closeMultilinePrompt();
+  input.focus();
 });
 form.addEventListener('submit', analyze);
 singleModeButton.addEventListener('click', () => setAnalysisMode('single'));
 batchModeButton.addEventListener('click', () => setAnalysisMode('batch'));
 batchButton.addEventListener('click', analyzeBatch);
 stopBatchButton.addEventListener('click', stopBatch);
+/** 只重試全部失敗列；焦點先移到批次進度標題，避免按鈕隱藏後焦點遺失。 */
+retryFailedButton.addEventListener('click', () => {
+  queueHeading.focus();
+  retryBatchItems(lastBatchRun ? lastBatchRun.items.flatMap((item, index) => (item.state === 'error' ? [index] : [])) : []);
+});
 previousResultGroupButton.addEventListener('click', () => moveResultGroup(-1));
 nextResultGroupButton.addEventListener('click', () => moveResultGroup(1));
-resultGroups.addEventListener('scroll', syncResultGroupNavigation);
+// 支援時只在橫向捲動結束後校準目前組，避免平滑捲動中途的位置覆寫點擊／焦點已指定的組並誤關檢視器。
+resultGroups.addEventListener('onscrollend' in window ? 'scrollend' : 'scroll', syncResultGroupNavigation);
+resultGroups.addEventListener('focusin', focusResultGroup);
+resultGroups.addEventListener('pointerdown', focusResultGroup);
+quickClear.addEventListener('click', () => {
+  const group = quickActionsGroup();
+  if (group) replaceSelection(group, () => false);
+});
+quickDownload.addEventListener('click', () => {
+  const group = quickActionsGroup();
+  if (group) downloadSelectedMedia(group);
+});
+/** 停止沿用群組原有入口，確保停用狀態與摘要只有一個來源。 */
+quickStop.addEventListener('click', () => {
+  quickActionsGroup()?.stopDownloadButton.click();
+  updateQuickActions();
+});
+/** 離開結果區時停用固定列，回到結果區再依目前組顯示。 */
+new IntersectionObserver(([entry]) => {
+  resultsInView = entry.isIntersecting;
+  updateQuickActions();
+}).observe(results);
+/** 依實際列高保留頁尾與捲動間距，讓末張卡片與之後的焦點捲動不被固定列遮住。 */
+new ResizeObserver(() => {
+  document.documentElement.style.setProperty('--quick-actions-height', `${quickActions.offsetHeight}px`);
+}).observe(quickActions);
 
 /** 頁面離開時取消受控下載，不保證背景或跨重載持續執行。 */
 window.addEventListener('pagehide', () => {
@@ -1334,6 +1903,7 @@ document.querySelector('#bookmarklet-link').href = bookmarklet;
 document.querySelector('#bookmarklet-code').value = bookmarklet;
 if (sourceEntry.kind === 'valid') {
   input.value = sourceEntry.source;
+  updateInputHints();
   setStatus('已帶入來源網址，請確認後按「分析」。');
 } else if (sourceEntry.kind === 'invalid') {
   setStatus('無法帶入來源網址，請手動貼上支援的 Instagram 或 X 內容 URL。', 'error');

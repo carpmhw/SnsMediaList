@@ -2,16 +2,30 @@
 <html lang="zh-Hant">
   <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="description" content="提供 Instagram 貼文、Reel、單則 Story、帳號當下 Story 清單與 X 狀態貼文的私人、暫存媒體清單。">
     <title>SNS Media List</title>
     <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="16x16 32x32 48x48">
     <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <script src="/preferences.js"></script>
     <link rel="stylesheet" href="/styles.css">
   </head>
   <body>
     <header class="site-brand">
       <p class="brand-mark">SNS / MEDIA</p>
+      <div class="display-preferences">
+        <label for="theme-select">外觀</label>
+        <select id="theme-select">
+          <option value="system">跟隨系統</option>
+          <option value="light">淺色</option>
+          <option value="dark">深色</option>
+        </select>
+        <label for="density-select">排列</label>
+        <select id="density-select">
+          <option value="comfortable">一般</option>
+          <option value="compact">緊湊</option>
+        </select>
+      </div>
     </header>
     <main class="app-shell">
       <section class="workspace-hero" aria-labelledby="page-title">
@@ -42,26 +56,55 @@
                 <button id="analyze-button" type="submit">分析</button>
               </div>
               <p id="post-url-error" class="field-error" hidden></p>
+              <div class="field-tools">
+                <button id="paste-single" class="text-button" type="button" aria-label="從剪貼簿貼上網址">貼上</button>
+                <p id="url-type-hint" class="field-hint"></p>
+              </div>
+              <div id="multiline-prompt" class="multiline-prompt" role="group" aria-label="多行網址轉入" hidden>
+                <p id="multiline-message" role="status" aria-live="polite"></p>
+                <p id="multiline-error" class="field-error" hidden></p>
+                <div class="multiline-actions">
+                  <button id="multiline-confirm" type="button">切換到批次並附加</button>
+                  <button id="multiline-cancel" class="secondary-button" type="button">取消</button>
+                </div>
+              </div>
             </div>
-            <p id="url-help" class="field-help">支援 HTTPS Instagram 貼文、Reel、單則 Story、帳號當下 Story 清單與 X 狀態貼文 URL。/stories/帳號/ 列出清單（最多 20 則），加數字 ID 只取單則。超量不截斷；帳號首頁、Stories tray 與 Highlights 不支援。可存取範圍取決於平台與部署驗證設定。</p>
-            <p id="privacy-reminder" class="privacy-note">請只下載你有權保存的內容。可信部署若使用服務管理者的 Instagram 工作階段，任何服務使用者都可能間接存取該帳號可見的私人或受眾限定 Story。結果與下載參照僅暫時保留。</p>
             <div id="batch-input-panel" class="batch-input" aria-labelledby="batch-heading" hidden>
-              <h3 id="batch-heading">批次分析</h3>
+              <h3 id="batch-heading" class="visually-hidden">批次分析</h3>
               <label for="batch-post-urls">內容 URL（每行一個，最多 5 個）</label>
               <textarea id="batch-post-urls" name="batch-urls" rows="5" maxlength="10240"
                 autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
                 aria-invalid="false" aria-describedby="url-help" disabled></textarea>
               <p id="batch-post-urls-error" class="field-error" hidden></p>
+              <div class="field-tools">
+                <button id="paste-batch" class="text-button" type="button" aria-label="從剪貼簿貼上網址">貼上</button>
+                <button id="tidy-batch" class="text-button" type="button" disabled>整理網址</button>
+                <p id="batch-summary" class="field-hint"></p>
+              </div>
               <div class="batch-actions">
                 <button id="analyze-batch-button" type="button">開始批次分析</button>
                 <button id="stop-batch-button" type="button" hidden>停止批次分析</button>
               </div>
               <section id="queue-status" class="queue-status" aria-labelledby="queue-heading" hidden>
-                <h3 id="queue-heading">批次進度</h3>
+                <h3 id="queue-heading" tabindex="-1">批次進度</h3>
                 <p id="queue-progress"></p>
                 <ol id="queue-items" class="queue-items" role="list"></ol>
+                <button id="retry-failed-button" type="button" hidden>重試所有失敗項目</button>
               </section>
             </div>
+            <p id="url-help" class="field-help">支援 HTTPS Instagram 貼文、Reel、單則 Story、帳號當下 Story 清單與 X 狀態貼文 URL。</p>
+            <details id="source-guide" class="source-guide">
+              <summary>格式範例與限制</summary>
+              <ul class="source-examples">
+                <li><code>instagram.com/p/貼文代碼/</code>、<code>instagram.com/reel/代碼/</code></li>
+                <li><code>instagram.com/stories/帳號/數字 ID/</code> 只取單則 Story</li>
+                <li><code>instagram.com/stories/帳號/</code> 列出當下清單（最多 20 則）</li>
+                <li><code>x.com/帳號/status/數字 ID</code></li>
+              </ul>
+              <p class="field-help">Story 清單超量時整次拒絕、不截斷，請改貼單則連結。帳號首頁、Stories tray 與 Highlights 不支援。可存取範圍取決於平台與部署驗證設定。</p>
+            </details>
+            <p id="privacy-reminder" class="privacy-note">請只下載你有權保存的內容。可信部署若使用服務管理者的 Instagram 工作階段，任何服務使用者都可能間接存取該帳號可見的私人或受眾限定 Story。結果與下載參照僅暫時保留。</p>
+            <button id="clear-workspace" class="text-button" type="button">清空工作區</button>
           </form>
           <details id="bookmarklet-tools" class="bookmarklet-tools">
             <summary>桌面書籤工具</summary>
@@ -94,6 +137,14 @@
             aria-controls="result-groups">下一組</button>
         </div>
         <div id="result-groups"></div>
+        <div id="quick-actions" class="quick-actions" role="group" aria-label="目前群組快捷操作" hidden>
+          <p id="quick-actions-summary" class="quick-actions-summary"></p>
+          <div class="quick-actions-buttons">
+            <button id="quick-clear" type="button">取消選取</button>
+            <button id="quick-stop" type="button" hidden>停止</button>
+            <button id="quick-download" type="button">下載已選</button>
+          </div>
+        </div>
       </section>
     </main>
 
@@ -103,7 +154,7 @@
         <div>
           <h2 id="viewer-heading">原始媒體檢視</h2>
           <p id="viewer-filename" class="viewer-filename"></p>
-          <p class="viewer-details"><span id="viewer-kind"></span> · <span id="viewer-position" aria-live="polite"></span></p>
+          <p class="viewer-details"><span id="viewer-group"></span> · <span id="viewer-kind"></span> · <span id="viewer-position" aria-live="polite"></span> · <span id="viewer-selected-count"></span></p>
         </div>
         <button id="viewer-close" type="button" autofocus>關閉</button>
       </header>
@@ -114,9 +165,19 @@
         <button id="viewer-next" type="button">下一則</button>
         <label class="viewer-selection"><input id="viewer-selected" type="checkbox">選取此項</label>
         <button id="viewer-size" type="button">原始大小</button>
+        <button id="viewer-zoom-out" type="button">縮小</button>
+        <button id="viewer-zoom-in" type="button">放大</button>
+        <span id="viewer-pan" class="viewer-pan" hidden>
+          <button type="button" data-pan="left">向左平移</button>
+          <button type="button" data-pan="right">向右平移</button>
+          <button type="button" data-pan="up">向上平移</button>
+          <button type="button" data-pan="down">向下平移</button>
+        </span>
         <button id="viewer-play" type="button" hidden>播放影片</button>
         <button id="viewer-recovery" type="button" hidden>重新分析此群組</button>
+        <button id="viewer-download" type="button">下載此項</button>
       </div>
+      <div id="viewer-strip" class="viewer-strip" role="group" aria-label="同組項目"></div>
     </dialog>
     <script type="module" src="/app.js"></script>
   </body>
