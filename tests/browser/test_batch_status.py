@@ -204,3 +204,162 @@ def test_stop_completion_does_not_repeat_identical_announcement(page: Page, base
     )
     assert len(messages) == 1
     assert "批次已停止" in messages[0]
+
+
+IN_FLIGHT_SETUP = """
+/** 包住 fetch 只觀察分析請求的同時數量，不改變回應內容。 */
+() => {
+  const original = window.fetch;
+  window.inFlight = 0;
+  window.maxInFlight = 0;
+  /** 計算 /api/extractions 同時進行中的最大數量。 */
+  window.fetch = async function (url, settings) {
+    if (!String(url).endsWith('/api/extractions')) return original(url, settings);
+    window.inFlight += 1;
+    window.maxInFlight = Math.max(window.maxInFlight, window.inFlight);
+    try {
+      return await original(url, settings);
+    } finally {
+      window.inFlight -= 1;
+    }
+  };
+}
+"""
+
+SOURCES = [f"https://x.com/creator/status/{number}" for number in range(1, 5)]
+
+
+def group_sources(page: Page) -> list[str]:
+    """依畫面順序讀取各結果群組的來源連結。"""
+    return page.locator(".result-group .source-link").evaluate_all(
+        "/** 讀取群組順序以核對補回位置。 */ links => links.map(link => link.getAttribute('href'))"
+    )
+
+
+def start_batch(page: Page, base_url: str, urls: list[str]) -> None:
+    """安裝並行觀察後開始指定網址的批次分析。"""
+    page.add_init_script(f"({IN_FLIGHT_SETUP})();")
+    page.goto(base_url)
+    page.locator("#batch-mode-button").click()
+    page.locator("#batch-post-urls").fill("\n".join(urls))
+    page.locator("#analyze-batch-button").click()
+
+
+def test_retry_all_failed_rows_restores_original_order(page: Page, base_url: str) -> None:
+    """A、C 成功、B 失敗、D 停止；只重送 B，補回後為 A、B、C 且 C 狀態保留。"""
+    calls: list[str] = []
+    held: list[Route] = []
+    fail = {SOURCES[1]}
+
+    def respond(route: Route) -> None:
+        """B 第一次失敗；暫留 C 以便在執行中停止，使 D 未開始。"""
+        source = route.request.post_data_json["url"]
+        calls.append(source)
+        if source in fail:
+            fail.discard(source)
+            route.fulfill(status=504, json={"code": "extraction_timeout", "message": "raw-x"})
+        elif source == SOURCES[2] and not held:
+            held.append(route)
+        else:
+            route.fulfill(json={**workflow.SUCCESS_PAYLOAD, "post_url": source})
+
+    page.route("**/api/extractions", respond)
+    page.route(
+        "**/api/media/**/download",
+        lambda route: route.fulfill(
+            status=204 if route.request.method == "HEAD" else 200,
+            content_type="image/jpeg",
+            body=b"" if route.request.method == "HEAD" else b"fixture-bytes",
+        ),
+    )
+    start_batch(page, base_url, SOURCES)
+    expect(page.locator(".queue-item").nth(2)).to_have_attribute("data-state", "running")
+    page.locator("#stop-batch-button").click()
+    held[0].fulfill(json={**workflow.SUCCESS_PAYLOAD, "post_url": SOURCES[2]})
+    expect(page.locator("#analyze-batch-button")).to_be_enabled()
+    expect(page.locator("#status")).to_contain_text("成功 2、失敗 1、已停止 1")
+    assert group_sources(page) == [SOURCES[0], SOURCES[2]]
+    rows = page.locator(".queue-item")
+    expect(rows.nth(0)).to_contain_text("1 個媒體")
+    expect(rows.nth(3).get_by_role("button")).to_have_count(0)
+
+    groups = page.locator(".result-group")
+    page.click("#next-result-group")
+    groups.nth(1).get_by_role("button", name="全選", exact=True).click()
+    groups.nth(1).get_by_role("button", name="下載選取項目", exact=True).click()
+    expect(groups.nth(1).locator(".download-summary")).to_contain_text("1 個下載已開始")
+
+    page.get_by_role("button", name="重試所有失敗項目", exact=True).click()
+    expect(page.locator("#status")).to_contain_text("成功 3、失敗 0、已停止 1")
+    assert calls == [SOURCES[0], SOURCES[1], SOURCES[2], SOURCES[1]]
+    assert group_sources(page) == SOURCES[:3]
+    third = groups.nth(2)
+    expect(third.get_by_role("heading", name="找到的媒體 第 3 組", exact=True)).to_be_visible()
+    expect(third.locator(".selection-summary")).to_have_text("1 / 1 已選取")
+    expect(third.locator(".download-summary")).to_contain_text("1 個下載已開始")
+    expect(third.get_by_role("button", name="下載項目 01，第 3 組", exact=True)).to_be_visible()
+    expect(page.locator("#result-group-position")).to_have_text("第 3/3 組")
+    expect(page.locator("body")).not_to_contain_text("raw-x")
+    assert page.evaluate("window.maxInFlight") == 1
+
+    page.get_by_role("button", name="前往結果，第 1 組", exact=True).click()
+    expect(page.locator("#result-group-position")).to_have_text("第 1/3 組")
+    expect(groups.nth(0).locator(".results-heading h2")).to_be_focused()
+    page.get_by_role("button", name="前往結果，第 3 組", exact=True).click()
+    expect(third.locator(".results-heading h2")).to_be_focused()
+    expect(page.locator("#result-group-position")).to_have_text("第 3/3 組")
+    assert len(calls) == 4
+
+
+def test_single_row_retry_can_fail_again(page: Page, base_url: str) -> None:
+    """只重試其中一列；再失敗時另一列不送出，兩列都仍可重試，焦點留在原列。"""
+    calls: list[str] = []
+
+    def respond(route: Route) -> None:
+        """所有請求都以含假敏感字串的錯誤回應。"""
+        calls.append(route.request.post_data_json["url"])
+        route.fulfill(status=504, json={"code": "extraction_timeout", "message": "raw-x"})
+
+    page.route("**/api/extractions", respond)
+    start_batch(page, base_url, SOURCES[:2])
+    expect(page.locator("#status")).to_contain_text("成功 0、失敗 2、已停止 0")
+    page.get_by_role("button", name="重試佇列第 1 項", exact=True).click()
+    expect(page.locator("#analyze-batch-button")).to_be_enabled()
+    expect(page.locator("#status")).to_contain_text("成功 0、失敗 2、已停止 0")
+    assert calls == [SOURCES[0], SOURCES[1], SOURCES[0]]
+    first_retry = page.get_by_role("button", name="重試佇列第 1 項", exact=True)
+    expect(first_retry).to_be_focused()
+    expect(page.get_by_role("button", name="重試佇列第 2 項", exact=True)).to_be_enabled()
+    expect(page.locator(".queue-item").nth(0).locator(".queue-item-error")).to_have_text(
+        "平台回應時間過長，請稍後再試。"
+    )
+    expect(page.locator("body")).not_to_contain_text("raw-x")
+    assert page.evaluate("window.maxInFlight") == 1
+
+
+def test_stop_during_retry_keeps_summary_consistent(page: Page, base_url: str) -> None:
+    """重試全部失敗列時停止，執行中項完成，未開始的失敗列改為已停止。"""
+    calls: list[str] = []
+    held: list[Route] = []
+
+    def respond(route: Route) -> None:
+        """首輪都失敗；重試的第一項暫留以便停止。"""
+        calls.append(route.request.post_data_json["url"])
+        if len(calls) == 3:
+            held.append(route)
+        else:
+            route.fulfill(status=504, json={"code": "extraction_timeout"})
+
+    page.route("**/api/extractions", respond)
+    start_batch(page, base_url, SOURCES[:2])
+    expect(page.locator("#status")).to_contain_text("失敗 2")
+    page.get_by_role("button", name="重試所有失敗項目", exact=True).click()
+    expect(page.locator(".queue-item").nth(0)).to_have_attribute("data-state", "running")
+    expect(page.locator(".queue-item").nth(1)).to_have_attribute("data-state", "pending")
+    expect(page.get_by_role("button", name="重試佇列第 2 項", exact=True)).to_have_count(0)
+    page.locator("#stop-batch-button").click()
+    held[0].fulfill(json={**workflow.SUCCESS_PAYLOAD, "post_url": SOURCES[0]})
+    expect(page.locator("#analyze-batch-button")).to_be_enabled()
+    expect(page.locator("#status")).to_contain_text("成功 1、失敗 0、已停止 1")
+    assert calls == [SOURCES[0], SOURCES[1], SOURCES[0]]
+    expect(page.get_by_role("button", name="重試所有失敗項目", exact=True)).to_be_hidden()

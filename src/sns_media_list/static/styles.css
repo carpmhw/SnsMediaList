@@ -468,6 +468,29 @@ button:where(:hover:not(:disabled)) {
   overflow-wrap: anywhere;
 }
 
+.download-failures {
+  flex-basis: 100%;
+  min-width: 0;
+  border-left: 1px solid var(--danger);
+  padding-left: 9px;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.download-failures[hidden] {
+  display: none;
+}
+
+.download-failures p,
+.download-failures ul {
+  margin: 0 0 6px;
+}
+
+.download-failures ul {
+  padding-left: 1.1rem;
+  overflow-wrap: anywhere;
+}
+
 .download-progress {
   flex-basis: 100%;
   width: 100%;
@@ -518,6 +541,81 @@ button:where(:hover:not(:disabled)) {
 
 .field-help {
   margin: 10px 0 0;
+}
+
+.field-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 12px;
+  min-width: 0;
+}
+
+.text-button,
+.secondary-button {
+  min-height: 44px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--text);
+}
+
+.text-button {
+  min-width: 44px;
+  padding: 8px 4px;
+  border: 0;
+  color: var(--accent);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.text-button:where(:hover:not(:disabled)),
+.secondary-button:where(:hover:not(:disabled)) {
+  background: transparent;
+  color: var(--accent-hover);
+}
+
+.text-button:disabled {
+  color: var(--muted);
+  cursor: default;
+  text-decoration: none;
+}
+
+.field-hint {
+  flex: 1 1 12rem;
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}
+
+#clear-workspace {
+  margin-top: 12px;
+}
+
+.multiline-prompt {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  padding: 12px 14px;
+  background: var(--surface-soft);
+}
+
+.multiline-prompt[hidden] {
+  display: none;
+}
+
+.multiline-prompt p {
+  margin: 0;
+}
+
+.multiline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .field-error {
@@ -615,6 +713,20 @@ button:where(:hover:not(:disabled)) {
 .queue-item-state {
   color: var(--text);
   font-weight: 700;
+}
+
+.queue-item-count {
+  color: var(--muted);
+}
+
+.queue-item .text-button {
+  min-height: 44px;
+  margin-left: auto;
+}
+
+#retry-failed-button {
+  justify-self: start;
+  margin-top: 12px;
 }
 
 .queue-item-error {

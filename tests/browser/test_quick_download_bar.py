@@ -270,3 +270,59 @@ def test_native_bar_reports_started_count_only(page: Page, base_url: str) -> Non
     assert requests.count("HEAD") == 2
     summary = page.locator(".download-summary").inner_text()
     expect(page.get_by_text(summary, exact=True)).to_have_count(1)
+
+
+def test_inserted_retry_group_keeps_bar_on_same_group(page: Page, base_url: str) -> None:
+    """重試補回的群組插在前面時，固定列、進度與停止仍指向原本那一組。"""
+    page.set_viewport_size({"width": 390, "height": 780})
+    folder.install_sink(page, hold="write")
+    sources = [FIRST_URL, SECOND_URL, "https://x.com/creator/status/3"]
+    failed: set[str] = set()
+
+    def extraction(route: Route) -> None:
+        """第二個來源第一次失敗，其餘回傳兩項合成媒體。"""
+        source = route.request.post_data_json["url"]
+        if source == SECOND_URL and source not in failed:
+            failed.add(source)
+            route.fulfill(status=504, json={"code": "extraction_timeout"})
+        else:
+            route.fulfill(json=payload_for(source, 2))
+
+    def media(route: Route) -> None:
+        """提供下載預檢與內容。"""
+        route.fulfill(
+            status=204 if route.request.method == "HEAD" else 200,
+            body=b"" if route.request.method == "HEAD" else b"fixture-bytes",
+        )
+
+    page.route("**/api/extractions", extraction)
+    page.route("**/api/media/**/download", media)
+    page.goto(base_url)
+    page.click("#batch-mode-button")
+    page.fill("#batch-post-urls", "\n".join(sources))
+    page.click("#analyze-batch-button")
+    expect(page.locator(".result-group")).to_have_count(2)
+    expect(page.get_by_role("button", name="重試所有失敗項目", exact=True)).to_be_visible()
+    page.click("#next-result-group")
+    third = page.locator(".result-group").filter(has_text="group-3-1.jpg")
+    third.get_by_role("button", name="全選", exact=True).click()
+    third.locator(".media-card").last.scroll_into_view_if_needed()
+    bar = quick_bar(page)
+    bar.get_by_role("button", name="下載已選項目，第 2 組", exact=True).click()
+    page.wait_for_function("window.diskEvents.includes('write')")
+    expect(bar).to_contain_text("第 2 組 · 已儲存 0 / 2")
+
+    page.get_by_role("button", name="重試所有失敗項目", exact=True).click()
+    expect(page.locator(".result-group")).to_have_count(3)
+    expect(page.locator("#result-group-position")).to_have_text("第 3/3 組")
+    third.locator(".media-card").last.scroll_into_view_if_needed()
+    expect(bar).to_contain_text("第 3 組 · 已儲存 0 / 2")
+    expect(page.locator(".result-group").nth(2)).to_contain_text("group-3-1.jpg")
+    bar.get_by_role("button", name="停止第 3 組下載", exact=True).click()
+    page.evaluate("window.releaseDisk()")
+    expect(third.locator(".download-summary")).to_contain_text("已停止")
+    bar.get_by_role("button", name="取消選取，第 3 組", exact=True).click()
+    expect(third.locator(".selection-summary")).to_have_text("0 / 2 已選取")
+    expect(page.locator(".result-group").nth(1).locator(".selection-summary")).to_have_text(
+        "0 / 2 已選取"
+    )
