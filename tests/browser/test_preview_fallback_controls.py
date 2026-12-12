@@ -71,7 +71,11 @@ def test_failed_preview_preserves_selected_focused_control_and_advances_queue(
         "/** 回退不得重建原生控制或丟掉原節點狀態。 */ el => el === window.originalSelection"
     )
     expect(first.locator(".media-metadata")).to_have_count(1)
-    expect(first.locator(".media-metadata")).to_contain_text("x-1-1.jpg")
+    expect(first.locator(".media-filename")).to_have_text("x-1-1.jpg")
+    assert first.inner_text().count("x-1-1.jpg") == 1
+    tile = first.locator(".fallback-tile").bounding_box()
+    metadata = first.locator(".media-metadata").bounding_box()
+    assert tile and metadata and metadata["y"] >= tile["y"] + tile["height"] - 1
     expect(page.locator(".selection-summary")).to_have_text("1 / 2 已選取")
     checkbox.press("Space")
     expect(page.locator(".selection-summary")).to_have_text("0 / 2 已選取")

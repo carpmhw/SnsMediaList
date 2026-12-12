@@ -67,6 +67,84 @@ def test_page_header_aligns_without_overflow(page: Page, base_url: str, width: i
     expect(analyze).to_be_enabled()
 
 
+TEXT_BETWEEN = """
+/** 收集模式切換與作用中欄位之間實際可見的文字，忽略視覺隱藏節點。 */
+field => {
+  const switchBottom = document.querySelector('.analysis-mode-switch')
+    .getBoundingClientRect().bottom;
+  const fieldTop = field.getBoundingClientRect().top;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const texts = [];
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const text = node.textContent.trim();
+    if (!text || node.parentElement.closest('.visually-hidden')) continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const rect = range.getBoundingClientRect();
+    if (rect.height > 0 && rect.top >= switchBottom - 1 && rect.bottom <= fieldTop + 1) {
+      texts.push(text);
+    }
+  }
+  return texts;
+}
+"""
+
+
+@pytest.mark.parametrize("viewport", [(390, 844), (1440, 900)], ids=["phone", "desktop"])
+def test_source_input_follows_mode_switch(
+    page: Page, base_url: str, viewport: tuple[int, int]
+) -> None:
+    """兩種模式的欄位與提交緊接切換鈕，詳細限制收合，權限提醒常駐且草稿保留。"""
+    width, height = viewport
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(base_url)
+    heading = page.get_by_role("heading", level=1)
+    assert heading.evaluate(
+        "/** 縮小主標，避免把輸入欄推出首屏。 */ "
+        "el => parseFloat(getComputedStyle(el).fontSize) <= 40"
+    )
+    single = page.locator("#post-url")
+    expect(single).to_be_in_viewport()
+    expect(page.get_by_role("button", name="分析", exact=True)).to_be_in_viewport()
+    assert single.evaluate(TEXT_BETWEEN) == ["內容 URL（必填）"]
+    single.fill("https://x.com/creator/status/1")
+
+    page.get_by_role("button", name="批次分析", exact=True).click()
+    batch = page.locator("#batch-post-urls")
+    expect(batch).to_be_focused()
+    expect(batch).to_be_in_viewport()
+    expect(page.get_by_role("button", name="開始批次分析", exact=True)).to_be_in_viewport()
+    assert batch.evaluate(TEXT_BETWEEN) == ["內容 URL（每行一個，最多 5 個）"]
+    batch.fill("https://x.com/creator/status/2")
+
+    help_text = page.locator("#url-help")
+    expect(help_text).to_be_visible()
+    expect(help_text).to_contain_text("Story 清單")
+    assert len(help_text.inner_text()) <= 80
+    for field in (single, batch):
+        assert "url-help" in (field.get_attribute("aria-describedby") or "").split()
+    guide = page.locator("#source-guide")
+    expect(guide).not_to_have_attribute("open", "")
+    expect(guide.locator("summary")).to_be_visible()
+    expect(guide).to_contain_text("Highlights 不支援")
+    expect(page.locator("#bookmarklet-tools")).not_to_have_attribute("open", "")
+    reminder = page.locator("#privacy-reminder")
+    expect(reminder).to_be_visible()
+    expect(reminder).to_contain_text("請只下載你有權保存的內容")
+    expect(reminder).to_contain_text("任何服務使用者都可能間接存取該帳號可見的私人或受眾限定 Story")
+    expect(reminder).to_contain_text("僅暫時保留")
+
+    page.get_by_role("button", name="單筆分析", exact=True).click()
+    expect(single).to_be_focused()
+    expect(single).to_have_value("https://x.com/creator/status/1")
+    page.get_by_role("button", name="批次分析", exact=True).click()
+    expect(batch).to_have_value("https://x.com/creator/status/2")
+    assert page.evaluate(
+        "/** 收合說明後仍不得產生水平溢出。 */ "
+        "() => document.documentElement.scrollWidth <= innerWidth"
+    )
+
+
 def test_error_details_keep_recovery_with_thin_rules(page: Page, base_url: str) -> None:
     """單項及選取下載錯誤仍有文字與恢復操作，只縮小側線。"""
     open_results(page, base_url)

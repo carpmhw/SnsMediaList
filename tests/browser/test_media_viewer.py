@@ -115,6 +115,42 @@ def test_viewer_opens_original_and_keeps_card_actions_separate(page: Page, base_
     expect(page.locator(".media-selection").first).to_be_checked()
 
 
+def test_thumbnail_opens_viewer_and_keeps_selection(page: Page, base_url: str) -> None:
+    """縮圖點擊只開檢視器，不勾選或下載；關閉後回到原卡片且保留外框選取。"""
+    calls = open_results(page, base_url)
+    downloads: list[str] = []
+    page.route("**/api/media/*/download", lambda route: downloads.append(route.request.method))
+    card = page.locator(".media-card").nth(1)
+    checkbox = card.get_by_role("checkbox", name="選取項目 02 第 1 組", exact=True)
+    border_before = card.evaluate("/** 記錄未選取外框。 */ el => getComputedStyle(el).outlineStyle")
+    checkbox.check()
+    assert border_before == "none"
+    expect(card).not_to_have_css("outline-style", "none")
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    visual = card.locator(".media-visual")
+    expect(visual).to_have_css("cursor", "zoom-in")
+    box = visual.bounding_box()
+    assert box
+    visual.click(position={"x": 20, "y": box["height"] - 20})
+    dialog = page.get_by_role("dialog", name="原始媒體檢視")
+    expect(dialog).to_be_visible()
+    expect(dialog.locator("#viewer-position")).to_have_text("2 / 2")
+    expect(page.locator("#viewer-selected")).to_be_checked()
+    page.keyboard.press("Escape")
+    expect(card.get_by_role("button", name="檢視項目 02，第 1 組", exact=True)).to_be_focused()
+    expect(checkbox).to_be_checked()
+    expect(page.locator(".selection-summary")).to_have_text("1 / 2 已選取")
+    checkbox.uncheck()
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    expect(card).to_have_css("outline-style", "none")
+    assert all("/second/view" in url for _, url in calls)
+    assert downloads == []
+    assert visual.evaluate(
+        "/** 縮圖不得成為額外 Tab 停靠點。 */ "
+        "el => el.tabIndex < 0 && !el.querySelector('a, [tabindex]')"
+    )
+
+
 def test_viewer_navigation_and_selection_share_group_state(page: Page, base_url: str) -> None:
     """同群組來源順序與共享選取在關閉後仍一致。"""
     open_results(page, base_url)

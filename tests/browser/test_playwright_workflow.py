@@ -736,7 +736,7 @@ def test_replacing_results_cancels_active_queued_and_delayed_preview_work(
     assert preview_server.attempts_for(retry_token) == 1
     assert preview_server.attempts_for(queued_token) == 0
     assert page.locator(".media-card").count() == 1
-    expect(page.locator(".media-visual .media-metadata")).to_contain_text("項目")
+    expect(page.locator(".media-card .media-metadata")).to_contain_text("項目")
 
 
 def test_unresolved_single_analysis_ignores_a_second_single_submit(
@@ -1307,8 +1307,8 @@ def test_media_card_renders_available_structured_metadata(page: Page, base_url: 
     expect(metadata).not_to_contain_text("undefined")
 
 
-def test_media_metadata_is_an_accessible_visual_overlay(page: Page, base_url: str) -> None:
-    """驗證結構化 metadata 位於縮圖浮層，並依桌機與手機互動條件顯示。"""
+def test_media_metadata_sits_below_preview(page: Page, base_url: str) -> None:
+    """驗證結構化 metadata 位於縮圖下方不遮圖，並依桌機與手機互動條件顯示。"""
 
     def extraction(route: Any, _request: Any) -> None:
         """回傳含完整 metadata 的固定媒體項目。"""
@@ -1322,14 +1322,14 @@ def test_media_metadata_is_an_accessible_visual_overlay(page: Page, base_url: st
 
     card = page.locator(".media-card")
     visual = card.locator(".media-visual")
-    metadata = visual.locator(".media-metadata")
+    metadata = card.locator(".media-body .media-metadata")
     expect(metadata).to_contain_text("項目")
     expect(metadata).to_contain_text("類型")
     expect(metadata).to_contain_text("格式")
     expect(metadata).to_contain_text("尺寸")
     expect(metadata).to_contain_text("平台")
     expect(metadata).to_contain_text("作者")
-    expect(card.locator(".media-body .media-metadata")).to_have_count(0)
+    expect(visual.locator(".media-metadata")).to_have_count(0)
     expect(metadata).to_have_css("opacity", "0")
 
     visual.hover()

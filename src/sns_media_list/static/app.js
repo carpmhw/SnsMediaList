@@ -27,6 +27,11 @@ const nextResultGroupButton = document.querySelector('#next-result-group');
 const resultGroupPosition = document.querySelector('#result-group-position');
 const analysisWorkbench = document.querySelector('.analysis-workbench');
 const analysisLoading = document.querySelector('#analysis-loading');
+const quickActions = document.querySelector('#quick-actions');
+const quickSummary = document.querySelector('#quick-actions-summary');
+const quickClear = document.querySelector('#quick-clear');
+const quickStop = document.querySelector('#quick-stop');
+const quickDownload = document.querySelector('#quick-download');
 const LOCAL_PREVIEW_URL = '/placeholder.svg';
 const PREVIEW_RETRY_DELAY_MS = 1000;
 const BATCH_DOWNLOAD_DELAY_MS = 500;
@@ -42,6 +47,8 @@ let activeExtraction = null;
 let activeResultGroupIndex = 0;
 const activeDownloadRuns = new Set();
 const copyFeedbackStates = new WeakMap();
+const groupsByRoot = new WeakMap();
+let resultsInView = false;
 let downloadDetailSequence = 0;
 const viewer = createMediaViewer({
   /** 使用同一群組選取集合更新所有卡片與摘要。 */
@@ -363,19 +370,82 @@ function clearResults() {
   updateResultGroupNavigation();
 }
 
-/** 依可見結果群組數量更新水平導覽按鈕與目前位置公告。 */
+/** 依可見結果群組數量更新水平導覽按鈕與目前位置公告；目前組可能改變，順帶同步固定操作列。 */
 function updateResultGroupNavigation() {
   const groups = [...resultGroups.querySelectorAll('.result-group')];
   const total = groups.length;
   resultGroupNavigation.hidden = total < 2;
   if (total < 2) {
     resultGroupPosition.textContent = total ? '第 1/1 組' : '';
+  } else {
+    activeResultGroupIndex = Math.min(Math.max(activeResultGroupIndex, 0), total - 1);
+    resultGroupPosition.textContent = `第 ${activeResultGroupIndex + 1}/${total} 組`;
+    previousResultGroupButton.disabled = activeResultGroupIndex === 0;
+    nextResultGroupButton.disabled = activeResultGroupIndex === total - 1;
+  }
+  updateQuickActions();
+}
+
+/**
+ * 依目前群組同步唯一的固定操作列；只鏡像群組既有選取與下載狀態，
+ * 不另建下載工作，也刻意不設 live region，公告仍由群組內原有狀態區負責。
+ * 列隱藏時若焦點在列內，交還給該組最近操作的卡片控制項，避免焦點掉回 body。
+ */
+function updateQuickActions() {
+  const root = resultGroups.children[activeResultGroupIndex];
+  const group = root ? groupsByRoot.get(root) : null;
+  const run = group?.downloadRun;
+  const selected = group ? group.selectedIndices.size : 0;
+  if (!group || results.hidden || !resultsInView || (selected === 0 && !run)) {
+    const hadFocus = quickActions.contains(document.activeElement);
+    quickActions.hidden = true;
+    if (hadFocus) {
+      const target = group?.lastCardControl?.isConnected
+        ? group.lastCardControl
+        : group?.root.querySelector('.media-selection');
+      target?.focus();
+    }
     return;
   }
-  activeResultGroupIndex = Math.min(Math.max(activeResultGroupIndex, 0), total - 1);
-  resultGroupPosition.textContent = `第 ${activeResultGroupIndex + 1}/${total} 組`;
-  previousResultGroupButton.disabled = activeResultGroupIndex === 0;
-  nextResultGroupButton.disabled = activeResultGroupIndex === total - 1;
+  const groupNumber = activeResultGroupIndex + 1;
+  let progress = `已選 ${selected} / ${group.payload.media.length}`;
+  if (run?.mode === 'folder') {
+    progress = run.directory
+      ? `已儲存 ${run.started} / ${run.total}，失敗 ${run.unavailable}`
+      : '正在選擇資料夾';
+  } else if (run) {
+    progress = `已啟動 ${run.started} / ${run.total}`;
+  }
+  quickSummary.textContent = `第 ${groupNumber} 組 · ${progress}`;
+  quickClear.setAttribute('aria-label', `取消選取，第 ${groupNumber} 組`);
+  quickDownload.setAttribute('aria-label', `下載已選項目，第 ${groupNumber} 組`);
+  quickStop.setAttribute('aria-label', `停止第 ${groupNumber} 組下載`);
+  // 以 aria-disabled 取代 disabled，執行中仍保留鍵盤焦點；實際防重入由 downloadSelectedMedia 負責。
+  quickDownload.setAttribute('aria-disabled', String(selected === 0 || Boolean(run)));
+  quickStop.setAttribute('aria-disabled', String(group.stopDownloadButton.disabled));
+  if (group.stopDownloadButton.hidden && document.activeElement === quickStop) quickDownload.focus();
+  quickStop.hidden = group.stopDownloadButton.hidden;
+  quickActions.hidden = false;
+}
+
+/** 取得固定操作列目前代表的群組；列隱藏或已無結果時回傳 null。 */
+function quickActionsGroup() {
+  const root = resultGroups.children[activeResultGroupIndex];
+  return quickActions.hidden || !root ? null : groupsByRoot.get(root);
+}
+
+/** 點擊或鍵盤進入某組時將其設為目前組，並記住最近操作的卡片控制項供焦點還原。 */
+function focusResultGroup(event) {
+  const root = event.target.closest('.result-group');
+  if (!root) return;
+  const group = groupsByRoot.get(root);
+  if (event.type === 'focusin' && event.target.closest('.media-card')) group.lastCardControl = event.target;
+  const index = Array.prototype.indexOf.call(resultGroups.children, root);
+  if (index !== activeResultGroupIndex) {
+    activeResultGroupIndex = index;
+    viewer.close(false);
+    updateResultGroupNavigation();
+  }
 }
 
 /** 捲動至相鄰群組，由軌道 CSS 依使用者動態偏好決定是否平滑。 */
@@ -467,7 +537,7 @@ function mediaFormat(filename) {
   return extension && /^[a-z0-9]+$/i.test(extension) ? extension.toUpperCase() : '';
 }
 
-/** 建立只包含有效 application-owned 資訊的結構化媒體 metadata。 */
+/** 建立只包含有效 application-owned 資訊的結構化媒體 metadata；檔名由卡片單一節點呈現，不在此重複。 */
 function createMediaMetadata(media, index, payload) {
   const list = document.createElement('dl');
   list.className = 'media-metadata';
@@ -488,7 +558,6 @@ function createMediaMetadata(media, index, payload) {
   addRow('長度', formatDuration(media.duration));
   addRow('平台', payload.platform === 'instagram' ? 'Instagram' : payload.platform === 'x' ? 'X' : '');
   addRow('作者', payload.author);
-  addRow('檔名', media.filename);
   return list;
 }
 
@@ -598,7 +667,11 @@ function pumpPreviewQueue() {
   entry.image.src = entry.url;
 }
 
-/** 建立來源順序卡片，讓選取與操作依項目及群組編號命名。 */
+/**
+ * 建立來源順序卡片，讓選取與操作依項目及群組編號命名。
+ * 資訊放在預覽下方避免遮圖；縮圖點擊沿用檢視按鈕作為入口與焦點返回點，
+ * 刻意不讓縮圖成為第二個 Tab 停靠點，鍵盤使用者仍走可見的「檢視」按鈕。
+ */
 function renderMediaCard(group, media, index, groupNumber) {
   const card = document.createElement('article');
   card.className = 'media-card';
@@ -633,9 +706,6 @@ function renderMediaCard(group, media, index, groupNumber) {
     visual.append(createFallbackTile(media));
   }
 
-  const metadata = createMediaMetadata(media, index, group.payload);
-  visual.append(metadata);
-
   const selectionLabel = document.createElement('label');
   selectionLabel.className = 'media-selection-label';
   const selection = document.createElement('input');
@@ -658,6 +728,8 @@ function renderMediaCard(group, media, index, groupNumber) {
 
   const body = document.createElement('div');
   body.className = 'media-body';
+  const fileRow = document.createElement('div');
+  fileRow.className = 'media-file-row';
   const filename = document.createElement('p');
   filename.className = 'media-filename';
   filename.textContent = media.filename;
@@ -682,7 +754,15 @@ function renderMediaCard(group, media, index, groupNumber) {
   viewButton.textContent = '檢視';
   viewButton.setAttribute('aria-label', `檢視項目 ${String(index + 1).padStart(2, '0')}，第 ${groupNumber} 組`);
   viewButton.addEventListener('click', () => viewer.open(group, index, viewButton));
-  body.append(filename, viewButton, copyButton, copyFeedback, downloadButton);
+  /** 勾選標籤保留原生切換，其餘縮圖區域等同按下可見的檢視按鈕。 */
+  visual.addEventListener('click', event => {
+    if (!event.target.closest('.media-selection-label')) viewer.open(group, index, viewButton);
+  });
+  const actions = document.createElement('div');
+  actions.className = 'media-actions';
+  actions.append(viewButton, downloadButton);
+  fileRow.append(filename, copyButton, copyFeedback);
+  body.append(fileRow, createMediaMetadata(media, index, group.payload), actions);
   card.append(visual, body);
   return card;
 }
@@ -762,7 +842,7 @@ function setGroupError(group, message) {
   group.error.hidden = false;
 }
 
-/** 以群組本地的媒體索引集合更新選取控制項狀態。 */
+/** 以群組本地的媒體索引集合更新選取控制項狀態，並讓固定操作列跟著反映同一份選取。 */
 function updateSelectionUi(group) {
   viewer.sync(group);
   const selected = group.selectedIndices.size;
@@ -771,6 +851,7 @@ function updateSelectionUi(group) {
   for (const checkbox of group.root.querySelectorAll('.media-selection')) {
     checkbox.checked = group.selectedIndices.has(Number(checkbox.dataset.mediaIndex));
   }
+  updateQuickActions();
 }
 
 /** 以媒體 predicate 取代單一結果群組的完整選取集合。 */
@@ -964,7 +1045,7 @@ async function downloadToFolder(run, media) {
   }
 }
 
-/** 依能力選擇資料夾或原生模式，固定快照、來源順序與群組狀態。 */
+/** 依能力選擇資料夾或原生模式，固定快照、來源順序與群組狀態；計數放在 run 上供固定操作列讀取。 */
 async function downloadSelectedMedia(group) {
   if (group.downloadRun) {
     return;
@@ -975,7 +1056,8 @@ async function downloadSelectedMedia(group) {
   }
   const run = {
     group, stopped: false, fatal: false, names: new Set(), directory: null,
-    index: 0, total: selectedMedia.length, lastProgressUpdate: 0,
+    index: 0, total: selectedMedia.length, lastProgressUpdate: 0, started: 0, unavailable: 0,
+    mode: supportsFolderDownloads() ? 'folder' : 'native',
     controller: typeof AbortController === 'function' ? new AbortController() : null,
   };
   group.downloadRun = run;
@@ -983,23 +1065,22 @@ async function downloadSelectedMedia(group) {
   setGroupStatus(group, '');
   group.downloadSummary.dataset.state = 'info';
   updateSelectionUi(group);
-  let started = 0;
-  let unavailable = 0;
   let needsRecovery = false;
   try {
-    if (supportsFolderDownloads()) {
+    if (run.mode === 'folder') {
       group.downloadSummary.textContent = '正在選擇資料夾...';
       // 必須在點擊的使用者啟動期間呼叫 picker，不得先 await 預檢。
       run.directory = await window.showDirectoryPicker({ mode: 'readwrite' });
       assertDownloadActive(run);
       group.stopDownloadButton.hidden = false;
       group.stopDownloadButton.disabled = false;
+      updateQuickActions();
     }
     for (const [index, media] of selectedMedia.entries()) {
       assertDownloadActive(run);
       run.index = index;
       if (run.directory) {
-        group.downloadSummary.textContent = `資料夾模式：已儲存 ${started} / ${selectedMedia.length}，失敗 ${unavailable}。`;
+        group.downloadSummary.textContent = `資料夾模式：已儲存 ${run.started} / ${selectedMedia.length}，失敗 ${run.unavailable}。`;
       }
       try {
         if (run.directory) {
@@ -1007,11 +1088,12 @@ async function downloadSelectedMedia(group) {
         } else {
           await preflightAndStartDownload(media, run);
         }
-        started += 1;
+        run.started += 1;
         assertDownloadActive(run);
         group.downloadSummary.textContent = run.directory
-          ? `已儲存 ${started} / ${selectedMedia.length}，失敗 ${unavailable}。`
-          : `${started} / ${selectedMedia.length} 個下載已啟動。`;
+          ? `已儲存 ${run.started} / ${selectedMedia.length}，失敗 ${run.unavailable}。`
+          : `${run.started} / ${selectedMedia.length} 個下載已啟動。`;
+        updateQuickActions();
         if (!run.directory) {
           await new Promise(resolve => window.setTimeout(resolve, BATCH_DOWNLOAD_DELAY_MS));
         }
@@ -1019,7 +1101,8 @@ async function downloadSelectedMedia(group) {
         if (run.stopped) {
           break;
         }
-        unavailable += 1;
+        run.unavailable += 1;
+        updateQuickActions();
         needsRecovery ||= error.code === 'token_expired' || error.code === 'token_not_found';
         if (run.fatal) {
           break;
@@ -1028,15 +1111,15 @@ async function downloadSelectedMedia(group) {
     }
     assertDownloadActive(run);
     const summary = run.directory
-      ? `已儲存 ${started} / ${selectedMedia.length}，失敗 ${unavailable}，未處理 ${selectedMedia.length - started - unavailable}。${unavailable ? '可能留下空白檔案。' : ''}`
-      : `${started} 個下載已開始，${unavailable} 個無法啟動。${selectedMedia.length > 1 ? '瀏覽器可能需要允許多檔下載。' : ''}儲存位置及詢問依瀏覽器設定，實際進度請查看瀏覽器下載。`;
+      ? `已儲存 ${run.started} / ${selectedMedia.length}，失敗 ${run.unavailable}，未處理 ${selectedMedia.length - run.started - run.unavailable}。${run.unavailable ? '可能留下空白檔案。' : ''}`
+      : `${run.started} 個下載已開始，${run.unavailable} 個無法啟動。${selectedMedia.length > 1 ? '瀏覽器可能需要允許多檔下載。' : ''}儲存位置及詢問依瀏覽器設定，實際進度請查看瀏覽器下載。`;
     group.downloadSummary.textContent = summary;
-    group.downloadSummary.dataset.state = unavailable ? 'error' : 'success';
+    group.downloadSummary.dataset.state = run.unavailable ? 'error' : 'success';
   } catch (error) {
     if (group.downloadRun === run && group.root.isConnected) {
       group.downloadSummary.textContent = error.name === 'AbortError'
         ? run.directory
-          ? `已停止下載。已儲存 ${started}，失敗 ${unavailable}，未處理 ${selectedMedia.length - started - unavailable}。可能留下空白檔案。`
+          ? `已停止下載。已儲存 ${run.started}，失敗 ${run.unavailable}，未處理 ${selectedMedia.length - run.started - run.unavailable}。可能留下空白檔案。`
           : '已停止下載，未繼續啟動項目。'
         : '無法使用所選資料夾，請檢查瀏覽器權限後重試。';
     }
@@ -1120,6 +1203,7 @@ function renderResults(payload, isSingleResult = false, existingGroup = null) {
     generation: 0,
     recoveryGeneration: 0,
   };
+  groupsByRoot.set(root, group);
   if (existingGroup) {
     if (group.downloadRun) {
       stopDownloadRun(group.downloadRun);
@@ -1320,7 +1404,40 @@ batchButton.addEventListener('click', analyzeBatch);
 stopBatchButton.addEventListener('click', stopBatch);
 previousResultGroupButton.addEventListener('click', () => moveResultGroup(-1));
 nextResultGroupButton.addEventListener('click', () => moveResultGroup(1));
-resultGroups.addEventListener('scroll', syncResultGroupNavigation);
+// 支援時只在橫向捲動結束後校準目前組，避免平滑捲動中途的位置覆寫點擊／焦點已指定的組並誤關檢視器。
+resultGroups.addEventListener('onscrollend' in window ? 'scrollend' : 'scroll', syncResultGroupNavigation);
+resultGroups.addEventListener('focusin', focusResultGroup);
+resultGroups.addEventListener('pointerdown', focusResultGroup);
+quickClear.addEventListener('click', () => {
+  const group = quickActionsGroup();
+  if (group) replaceSelection(group, () => false);
+});
+quickDownload.addEventListener('click', () => {
+  const group = quickActionsGroup();
+  if (group) downloadSelectedMedia(group);
+});
+/** 停止沿用群組原有入口，確保停用狀態與摘要只有一個來源。 */
+quickStop.addEventListener('click', () => {
+  quickActionsGroup()?.stopDownloadButton.click();
+  updateQuickActions();
+});
+/** 離開結果區時停用固定列，回到結果區再依目前組顯示。 */
+new IntersectionObserver(([entry]) => {
+  resultsInView = entry.isIntersecting;
+  updateQuickActions();
+}).observe(results);
+/**
+ * 依實際列高保留頁尾與捲動間距，讓末張卡片與焦點不被固定列遮住；
+ * 列出現或變高時若剛好蓋住目前焦點，依 scroll-padding 把焦點捲到列上方。
+ */
+new ResizeObserver(() => {
+  document.documentElement.style.setProperty('--quick-actions-height', `${quickActions.offsetHeight}px`);
+  const focused = document.activeElement;
+  if (!quickActions.hidden && results.contains(focused) && !quickActions.contains(focused)
+    && focused.getBoundingClientRect().bottom > quickActions.getBoundingClientRect().top) {
+    focused.scrollIntoView({ block: 'nearest' });
+  }
+}).observe(quickActions);
 
 /** 頁面離開時取消受控下載，不保證背景或跨重載持續執行。 */
 window.addEventListener('pagehide', () => {
