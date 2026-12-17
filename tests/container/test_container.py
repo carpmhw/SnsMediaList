@@ -150,6 +150,37 @@ def test_compose_enforces_single_non_root_read_only_service() -> None:
     assert "/media" not in compose
 
 
+def test_compose_healthcheck_probes_local_liveness_with_busybox_wget() -> None:
+    """確認健康檢查以 BusyBox wget 直接 GET 容器內 /healthz，不另啟 Python 或經代理。
+
+    以整段文字比對鎖定 CMD 參數、固定本機 URL 與時間設定，避免僅改其中一項時仍通過。
+    """
+    compose = (PROJECT_ROOT / "docker-compose.yaml").read_text()
+
+    expected = (
+        "    healthcheck:\n"
+        "      test:\n"
+        "        - CMD\n"
+        "        - busybox\n"
+        "        - wget\n"
+        "        - -Y\n"
+        '        - "off"\n'
+        "        - -q\n"
+        "        - -T\n"
+        '        - "3"\n'
+        "        - -O\n"
+        "        - /dev/null\n"
+        "        - http://127.0.0.1:8000/healthz\n"
+        "      interval: 60s\n"
+        "      timeout: 5s\n"
+        "      retries: 3\n"
+        "      start_period: 10s\n"
+    )
+    assert expected in compose
+    assert compose.count("healthcheck:") == 1
+    assert "urllib.request" not in compose
+
+
 def test_compose_documents_bounded_runtime_settings() -> None:
     """Verify Compose carries the documented network and resource limits."""
     compose = (PROJECT_ROOT / "docker-compose.yaml").read_text()
