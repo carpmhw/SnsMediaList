@@ -532,3 +532,28 @@ def test_operations_documents_media_ttl_header_estimate_and_proxy() -> None:
         "MCP",
     ):
         assert text in section, text
+
+
+def test_offline_failure_summary_example_reproduces_documented_output() -> None:
+    """操作指南的合成輸入範例實際執行後，輸出須與文件中的預期結果完全一致。"""
+    import subprocess
+    import sys
+
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("### 離線擷取失敗摘要")[2].partition("\n## ")[0]
+    assert "docker compose logs --no-log-prefix" in section
+    assert "scripts/summarize_extraction_failures.py" in section
+    assert "不代表服務正常" in section
+    command = re.search(r"```bash\n(printf .*?)\n```", section, re.DOTALL)
+    expected = re.search(r"```text\n(.*?)```", section, re.DOTALL)
+    assert command is not None and expected is not None
+    lines = re.findall(r"^\s*'([^']*)'", command.group(1), re.MULTILINE)
+    assert len(lines) == 5
+    result = subprocess.run(
+        [sys.executable, str(PROJECT_ROOT / "scripts/summarize_extraction_failures.py")],
+        input=("\n".join(lines) + "\n").encode(),
+        capture_output=True,
+        check=True,
+    )
+    assert result.stdout.decode() == expected.group(1)
+    assert result.stderr == b""

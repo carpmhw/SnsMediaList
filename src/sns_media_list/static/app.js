@@ -110,6 +110,23 @@ const ERROR_MESSAGES = {
   token_not_found: '下載參照已不可用，請重新分析內容。',
 };
 
+// 分析流程（單筆、批次與重新分析）共用的固定指引；以錯誤碼選字，不顯示回應原文或瀏覽器例外。
+// 限流區分本機額度與來源平台，認證只請管理者核對而不要求使用者提供 Cookie。
+const EXTRACTION_FALLBACK_MESSAGE = '目前無法分析此內容。請確認網址可正常開啟，稍後再重試。';
+const EXTRACTION_MESSAGES = {
+  ...ERROR_MESSAGES,
+  local_rate_limited: '本服務目前同時處理的分析已達上限，請等候進行中的分析完成後再重試。',
+  upstream_rate_limited: '來源平台暫時限制存取，請過幾分鐘再重試；連續重試可能延長限制。',
+  platform_authentication_failed: '平台驗證工作階段無法使用，請服務管理者核對平台登入設定；本頁不需要也不接受 Cookie。',
+  capacity_exceeded: '暫存結果容量已滿，請等先前分析的連結到期釋放後再重新分析。',
+  extraction_failed: EXTRACTION_FALLBACK_MESSAGE,
+};
+
+/** 依公開錯誤碼取分析指引；沒有錯誤碼（如連線失敗）或未知碼時一律採保守的通用建議。 */
+function extractionMessage(error) {
+  return Object.hasOwn(EXTRACTION_MESSAGES, error?.code) ? EXTRACTION_MESSAGES[error.code] : EXTRACTION_FALLBACK_MESSAGE;
+}
+
 // 卡片上的選取下載結果；原生交付刻意只說交給瀏覽器，不宣稱已儲存。
 const DOWNLOAD_STATE_TEXT = {
   pending: '選取下載：未開始',
@@ -614,9 +631,7 @@ async function runBatch(run) {
           return;
         }
         item.state = 'error';
-        item.errorMessage = error?.code && Object.hasOwn(ERROR_MESSAGES, error.code)
-          ? ERROR_MESSAGES[error.code]
-          : '目前無法分析此內容。';
+        item.errorMessage = extractionMessage(error);
       }
       renderBatchQueue(run);
       if (run.stopped) {
@@ -1675,8 +1690,8 @@ async function reAnalyzeGroup(group, recoveryButton) {
   } catch (error) {
     if (group.recoveryGeneration === recoveryGeneration) {
       setGroupStatus(group, '重新分析失敗。', 'error');
-      setGroupError(group, error.message || '目前無法分析此內容。');
-      setStatus(error.message || '目前無法分析此內容。', 'error');
+      setGroupError(group, extractionMessage(error));
+      setStatus(extractionMessage(error), 'error');
     }
   }
 }
@@ -1857,7 +1872,7 @@ async function analyze(event, preserveResults = false) {
       return;
     }
     const canReanalyze = error.code === 'token_expired' || error.code === 'token_not_found';
-    setStatus(error.message || '目前無法分析此內容。', 'error', canReanalyze);
+    setStatus(extractionMessage(error), 'error', canReanalyze);
     if ((error.code === 'invalid_url' || error.code === 'unsupported_url')
       && !input.disabled && input.value.trim() === submittedUrl) {
       setFieldError(input, singleInputError, ERROR_MESSAGES[error.code]);

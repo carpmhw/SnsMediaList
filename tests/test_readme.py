@@ -163,3 +163,24 @@ def test_readme_documents_explicit_mcp_activation_and_media_origins() -> None:
     ):
         assert text in section
     assert "SNS_MEDIA_MCP_ENABLED=true docker compose" not in section
+
+
+def test_readme_error_guidance_matches_web_messages() -> None:
+    """README 的分析錯誤指引與網頁固定訊息一致，並說明手動重試。"""
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    script = (PROJECT_ROOT / "src/sns_media_list/static/app.js").read_text(encoding="utf-8")
+    section = readme.partition("## 常見錯誤")[2].partition("\n## ")[0]
+    rows = {
+        "local_rate_limited": "等候進行中的分析完成",
+        "upstream_rate_limited": "過幾分鐘再重試",
+        "platform_authentication_failed": "核對平台登入設定",
+        "capacity_exceeded": "連結到期釋放",
+        "extraction_limit_exceeded": "單則連結",
+    }
+    for code, phrase in rows.items():
+        row = re.search(rf"^\|\s*`{code}`\s*\|[^\n]*$", section, re.MULTILINE)
+        assert row is not None, code
+        assert phrase in row.group(), code
+        assert phrase in script, code
+    for text in ("單筆、批次與重新分析", "不需要也不接受 Cookie", "不會自動重試", "手動重試"):
+        assert text in section, text

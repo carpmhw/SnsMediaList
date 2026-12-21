@@ -617,6 +617,47 @@ Stage 不改變公開錯誤；未提供時省略，無效值正規化為 `unknow
 {"event":"extraction_failed","request_id":"0123456789abcdef0123456789abcdef","platform":"instagram","outcome":"failed","duration_ms":12.5,"reason_code":"extraction_failed","failure_stage":"extractor_process_unclassified","extractor_diagnostic_source":"datajob_error","extractor_error_type":"http_error","extractor_exit_code":0,"extractor_http_statuses":[500]}
 ```
 
+### 離線擷取失敗摘要
+
+`scripts/summarize_extraction_failures.py` 從標準輸入讀取既有的無前綴 JSON 日誌，只統計 `extraction_failed` 事件，依 `platform`、`reason_code` 與 `failure_stage` 的固定白名單計數，並列出對應本指南段落的排查方向。它不連外、不寫檔，也不輸出任何輸入原文、request ID 或自由文字；白名單外的值一律歸入「（未知）」，缺漏或 null 為「（未提供）」。格式錯誤的行只計入略過數，超過 16384 bytes 的行整行略過。
+
+```bash
+docker compose logs --no-log-prefix --since 1h app \
+  | uv run --locked python scripts/summarize_extraction_failures.py
+```
+
+零筆失敗不代表服務正常：日誌可能缺漏、已輪替或時間範圍不足，請同時核對「其他事件」與略過數。以下合成輸入可重跑，用來確認工具版本與輸出格式：
+
+```bash
+printf '%s\n' \
+  '{"event":"extraction_failed","platform":"instagram","outcome":"failed","duration_ms":12.5,"reason_code":"story_unavailable","failure_stage":"extractor_platform_error"}' \
+  '{"event":"extraction_failed","platform":"instagram","outcome":"failed","duration_ms":9.0,"reason_code":"story_unavailable","failure_stage":"extractor_platform_error"}' \
+  '{"event":"extraction_complete","platform":"x","outcome":"success","duration_ms":8.0,"item_count":2}' \
+  '{"event":"extraction_failed","platform":"x","outcome":"failed","duration_ms":4.0,"reason_code":"extraction_failed"}' \
+  'not-json' \
+  | uv run --locked python scripts/summarize_extraction_failures.py
+```
+
+預期輸出：
+
+```text
+擷取失敗摘要（只統計 extraction_failed 事件）
+擷取失敗事件：3
+其他事件：1
+略過：格式錯誤 1、超長 0
+未知或缺漏值：平台 0、原因 0、階段 1
+
+筆數  平台          原因                              階段
+   2  instagram     story_unavailable                 extractor_platform_error
+   1  x             extraction_failed                 （未提供）
+
+排查方向：
+- extraction_failed：無法細分的失敗；依同列的 failure_stage 排查。見 OPERATIONS.md#failure-stage
+- extractor_platform_error：已命中驗證、可見性或限流分類；依公開原因處理。見 OPERATIONS.md#instagram-story-extraction-diagnostics
+- story_unavailable：不細分過期、刪除或不可見；核對精確網址與帳號可見性。見 OPERATIONS.md#instagram-story-extraction-diagnostics
+- 未知或未提供的原因／階段沒有固定對照，請核對日誌來源與服務版本。
+```
+
 <a id="instagram-extractor-compatibility"></a>
 ## Instagram extractor 相容性排查
 

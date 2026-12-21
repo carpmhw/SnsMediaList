@@ -232,13 +232,16 @@ OPERATIONS.md         部署、設定、診斷與驗證指南
 | `story_auth_required` | 403 | 未配置 Instagram Cookie，或匿名 Story 擷取需要登入驗證；請聯絡服務管理者 |
 | `story_unavailable` | 404 | 精確 Story 或帳號清單目前無可取得的內容；不細分或推斷已過期、刪除或不可見 |
 | `no_media` | 422 | 內容中沒有可下載的媒體 |
-| `extraction_limit_exceeded` | 422 | Story 清單超過上限，請改貼單則連結 |
-| `local_rate_limited` | 429 | 本機請求額度用盡或 extraction/download slot 已滿，依 `Retry-After` 等待 |
-| `upstream_rate_limited` | 429 | 平台暫時限制請求，請稍後再試 |
-| `platform_authentication_failed` | 503 | 平台 session／驗證要求無法使用；不代表已確認 Cookie 過期 |
+| `extraction_limit_exceeded` | 422 | Story 清單超過上限，不截取部分結果；請改貼單則連結 |
+| `local_rate_limited` | 429 | 本服務的請求額度或同時處理數已滿；請等候進行中的分析完成，或依 `Retry-After` 等待後再重試 |
+| `upstream_rate_limited` | 429 | 來源平台暫時限制請求；請過幾分鐘再重試，連續重試可能延長限制 |
+| `platform_authentication_failed` | 503 | 平台 session／驗證要求無法使用；請服務管理者核對平台登入設定，不代表已確認 Cookie 過期 |
+| `capacity_exceeded` | 503 | 暫存結果容量已滿；請等先前分析的連結到期釋放後再重新分析 |
 | `extraction_failed` | 502 | 其他擷取失敗；configured Story 僅有 HTTP 401/403 時保守歸類 |
 | `extraction_timeout` | 504 | 擷取超過既有期限，請稍後再試 |
 | `token_not_found`／`token_expired` | 404／410 | 連結不存在、已過期或服務已重啟，請重新分析 |
+
+網頁在單筆、批次與重新分析使用同一份固定指引：依錯誤碼說明下一步，不顯示回應原文或瀏覽器例外；連線失敗或未知錯誤碼只給通用建議。驗證類錯誤只請管理者處理，網頁不需要也不接受 Cookie。服務不會自動重試，可按「分析」、佇列列的「重試」或「重新分析此項」手動重試。
 
 Story 的帳號解析可能先於 Story 查詢失敗：`Requested user could not be found` 會回傳 `extraction_failed`／502，不表示 Story 已失效。瀏覽器可見或已配置 Cookie，都不能證明服務使用的工作階段有效。
 
