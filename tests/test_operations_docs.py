@@ -122,6 +122,7 @@ def test_folder_download_guidance_preserves_browser_and_stream_boundaries() -> N
         "已中斷",
         "未處理數等於已中斷加未開始",
         "不自動刪除",
+        "單檔下載或檢視確認失效的項目會從重選候選排除",
         "不覆寫",
         "權限",
         "取消",
@@ -544,6 +545,14 @@ def test_offline_failure_summary_example_reproduces_documented_output() -> None:
     assert "docker compose logs --no-log-prefix" in section
     assert "scripts/summarize_extraction_failures.py" in section
     assert "不代表服務正常" in section
+    for text in (
+        "逐行",
+        "不保留原始行",
+        "不隨輸入筆數增加",
+        "不含換行",
+        "服務已正規化的 `unknown`",
+    ):
+        assert text in section, text
     command = re.search(r"```bash\n(printf .*?)\n```", section, re.DOTALL)
     expected = re.search(r"```text\n(.*?)```", section, re.DOTALL)
     assert command is not None and expected is not None

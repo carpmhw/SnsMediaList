@@ -111,11 +111,12 @@ const ERROR_MESSAGES = {
 };
 
 // 分析流程（單筆、批次與重新分析）共用的固定指引；以錯誤碼選字，不顯示回應原文或瀏覽器例外。
-// 限流區分本機額度與來源平台，認證只請管理者核對而不要求使用者提供 Cookie。
+// 限流區分本機與來源平台，認證只請管理者核對而不要求使用者提供 Cookie。
 const EXTRACTION_FALLBACK_MESSAGE = '目前無法分析此內容。請確認網址可正常開啟，稍後再重試。';
 const EXTRACTION_MESSAGES = {
   ...ERROR_MESSAGES,
-  local_rate_limited: '本服務目前同時處理的分析已達上限，請等候進行中的分析完成後再重試。',
+  // 時間窗額度與併發上限回傳同一公開碼，文字涵蓋兩者，不從等待秒數推測實際原因。
+  local_rate_limited: '本服務的分析請求額度或同時處理數已達上限，請稍候再試。',
   upstream_rate_limited: '來源平台暫時限制存取，請過幾分鐘再重試；連續重試可能延長限制。',
   platform_authentication_failed: '平台驗證工作階段無法使用，請服務管理者核對平台登入設定；本頁不需要也不接受 Cookie。',
   capacity_exceeded: '暫存結果容量已滿，請等先前分析的連結到期釋放後再重新分析。',
@@ -718,7 +719,7 @@ function updateResultGroupNavigation() {
 }
 
 /**
- * 依目前群組同步唯一的固定操作列；只鏡像群組既有選取與下載狀態，
+ * 依目前群組同步唯一的固定操作列；只鏡像群組既有選取、下載與更新中狀態，
  * 不另建下載工作，也刻意不設 live region，公告仍由群組內原有狀態區負責。
  * 列隱藏時若焦點在列內，交還給該組最近操作的卡片控制項，避免焦點掉回 body；
  * 列出現時若蓋住目前焦點，依 scroll-padding 把焦點捲到列上方。
@@ -753,7 +754,7 @@ function updateQuickActions() {
   quickDownload.setAttribute('aria-label', `下載已選項目，第 ${groupNumber} 組`);
   quickStop.setAttribute('aria-label', `停止第 ${groupNumber} 組下載`);
   // 以 aria-disabled 取代 disabled，執行中仍保留鍵盤焦點；實際防重入由 downloadSelectedMedia 負責。
-  quickDownload.setAttribute('aria-disabled', String(selected === 0 || Boolean(run)));
+  quickDownload.setAttribute('aria-disabled', String(selected === 0 || Boolean(run) || Boolean(group.refreshing)));
   quickStop.setAttribute('aria-disabled', String(group.stopDownloadButton.disabled));
   if (group.stopDownloadButton.hidden && document.activeElement === quickStop) quickDownload.focus();
   quickStop.hidden = group.stopDownloadButton.hidden;
@@ -1242,11 +1243,12 @@ function updateSelectionUi(group) {
   viewer.sync(group);
   const selected = group.selectedIndices.size;
   group.selectionSummary.textContent = `${selected} / ${group.payload.media.length} 已選取`;
-  group.downloadSelectedButton.disabled = selected === 0 || Boolean(group.downloadRun);
-  group.retryFailuresButton.disabled = Boolean(group.downloadRun);
+  const blocked = Boolean(group.downloadRun) || Boolean(group.refreshing);
+  group.downloadSelectedButton.disabled = selected === 0 || blocked;
+  group.retryFailuresButton.disabled = blocked;
   group.reselectButton.disabled = Boolean(group.downloadRun);
   const proactive = group.recovery?.querySelector('.re-analyze[data-proactive]');
-  if (proactive) proactive.disabled = Boolean(group.downloadRun) || activeExtraction !== null || activeBatchRun !== null;
+  if (proactive) proactive.disabled = blocked || activeExtraction !== null || activeBatchRun !== null;
   for (const checkbox of group.root.querySelectorAll('.media-selection')) {
     checkbox.checked = group.selectedIndices.has(Number(checkbox.dataset.mediaIndex));
   }
@@ -1451,10 +1453,11 @@ async function downloadToFolder(run, media) {
  * 傳入 retryIndices 時只處理該失敗快照而不讀勾選。批次結束後記下確定失敗的項目索引與原因，
  * 已啟動、已儲存、停止時進行中及未處理的項目都不列入；取消選資料夾則保留前次清單。
  * 每項另記最近一次結果（未開始、進行中、已儲存／已交給瀏覽器、已中斷或失敗原因），
- * 摘要中的未處理數即為本批已中斷加未開始的項目數。
+ * 摘要中的未處理數即為本批已中斷加未開始的項目數。本組重新分析尚未結束時一律不啟動。
  */
 async function downloadSelectedMedia(group, retryIndices = null) {
-  if (group.downloadRun) {
+  // 固定列以 aria-disabled 保留焦點仍可點擊，入口須再攔截本組更新中的情況。
+  if (group.downloadRun || group.refreshing) {
     return;
   }
   const indices = retryIndices
@@ -1562,9 +1565,7 @@ async function downloadSelectedMedia(group, retryIndices = null) {
           renderDownloadFailures(group, failures);
         }
         // 依本組逐項結果決定重選入口；取消挑選時結果未變，入口維持原狀。
-        const unprocessed = unprocessedIndices(group).length;
-        group.reselectButton.hidden = unprocessed === 0;
-        group.reselectButton.textContent = `選取未處理項目（${unprocessed}）`;
+        renderReselectButton(group);
         group.stopDownloadButton.hidden = true;
         group.downloadProgress.hidden = true;
         group.downloadDetail.textContent = '';
@@ -1605,18 +1606,35 @@ function setDownloadState(run, index, state, reason = null) {
     : DOWNLOAD_STATE_TEXT[state];
 }
 
-/** 依來源順序列出本組最近結果為已中斷或未開始的索引，不含確定失敗與過期項目。 */
+/**
+ * 依來源順序列出本組最近結果為已中斷或未開始的索引，不含確定失敗項目，
+ * 也排除之後經單檔下載或檢視確認失效的項目；逐項結果本身維持原批次紀錄不改寫。
+ */
 function unprocessedIndices(group) {
   return [...group.downloadStates]
-    .flatMap(([index, item]) => (item.state === 'interrupted' || item.state === 'pending' ? [index] : []))
+    .flatMap(([index, item]) => (
+      (item.state === 'interrupted' || item.state === 'pending') && !group.expiredIndices.has(index) ? [index] : []))
     .sort((left, right) => left - right);
 }
 
-/** 只在下載或檢視明確回報參照過期時標示該項，不推論其他項目；同時提供群組復原入口。 */
+/** 以與點擊相同的候選清單更新重選入口的數量與顯示，候選歸零即隱藏。 */
+function renderReselectButton(group) {
+  const unprocessed = unprocessedIndices(group).length;
+  group.reselectButton.hidden = unprocessed === 0;
+  group.reselectButton.textContent = `選取未處理項目（${unprocessed}）`;
+}
+
+/**
+ * 只在下載或檢視明確回報參照過期時標示該項，不推論其他項目；同時提供群組復原入口。
+ * 另記入本版結果的失效索引並刷新重選入口，讓數量與實際重選一致；預估到期或預覽失敗不算證據。
+ */
 function markItemExpired(group, index) {
   const card = group.root.querySelectorAll('.media-card')[index];
   if (!card) return;
   card.dataset.reference = 'expired';
+  group.expiredIndices.add(index);
+  // 入口只在批次結算後出現；尚未顯示時不提前打開，結算時會以同一清單計算。
+  if (!group.reselectButton.hidden) renderReselectButton(group);
   let note = card.querySelector('.media-state');
   if (!note) {
     note = document.createElement('p');
@@ -1663,7 +1681,11 @@ function offerGroupRecovery(group, proactive = false) {
   group.recovery.append(message, button);
 }
 
-/** 原地重新分析群組，成功重建時只復原仍屬該群組的鍵盤定位。 */
+/**
+ * 原地重新分析群組，成功重建時只復原仍屬該群組的鍵盤定位。
+ * 送出請求前標記本組更新中，期間阻止本組選取下載與失敗重試，避免成功替換時中止稍後啟動的下載；
+ * 失敗或未送出時以同一 recoveryGeneration 解除，成功則由重新渲染重設，清空後的舊清理不影響新組。
+ */
 async function reAnalyzeGroup(group, recoveryButton) {
   if (activeExtraction || activeBatchRun) {
     return;
@@ -1672,6 +1694,8 @@ async function reAnalyzeGroup(group, recoveryButton) {
   const focusOrigin = document.activeElement;
   const recoveryGeneration = ++group.recoveryGeneration;
   recoveryButton.disabled = true;
+  group.refreshing = true;
+  updateSelectionUi(group);
   setGroupStatus(group, '正在重新分析此項...', 'loading');
   try {
     const payload = await requestExtraction(group.payload.post_url);
@@ -1692,6 +1716,11 @@ async function reAnalyzeGroup(group, recoveryButton) {
       setGroupStatus(group, '重新分析失敗。', 'error');
       setGroupError(group, extractionMessage(error));
       setStatus(extractionMessage(error), 'error');
+    }
+  } finally {
+    if (group.refreshing && group.recoveryGeneration === recoveryGeneration && group.root.isConnected) {
+      group.refreshing = false;
+      updateSelectionUi(group);
     }
   }
 }
@@ -1724,8 +1753,10 @@ function renderResults(payload, isSingleResult = false, existingGroup = null, be
   }
   group.payload = payload;
   group.selectedIndices = new Set();
-  // 逐項選取下載結果只屬於這一版結果；原地替換即整份捨棄。
+  // 逐項選取下載結果只屬於這一版結果；原地替換即整份捨棄，更新中狀態也隨新結果解除。
   group.downloadStates = new Map();
+  group.refreshing = false;
+  group.expiredIndices = new Set();
   root.className = 'result-group';
   root.replaceChildren();
   const heading = document.createElement('div');

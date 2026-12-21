@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from typing import BinaryIO, TextIO
 
 from sns_media_list.errors import FAILURE_STAGES
@@ -82,30 +83,34 @@ def classify(value: object, allowed: frozenset[str]) -> str:
     return UNKNOWN
 
 
-def read_lines(stream: BinaryIO) -> tuple[list[bytes], int]:
-    """逐行有界讀取；超過上限的行連同其餘部分完整略過，回傳有效行與超長行數。"""
-    lines: list[bytes] = []
-    oversized = 0
+def bounded_lines(stream: BinaryIO) -> Iterator[bytes | None]:
+    """逐行有界讀取並立即交出，不累積原始行；超長行連同其餘部分完整略過並交出 None。
+
+    內容（不含換行）恰為上限仍屬合法；超過一位元組即為超長。
+    """
     while True:
         chunk = stream.readline(MAX_LINE_BYTES + 1)
         if not chunk:
-            return lines, oversized
-        if len(chunk) > MAX_LINE_BYTES:
-            oversized += 1
+            return
+        if len(chunk) > MAX_LINE_BYTES and not chunk.endswith(b"\n"):
             # 丟棄同一行剩餘內容，避免把後半段誤當成新的一行。
             while chunk and not chunk.endswith(b"\n"):
                 chunk = stream.readline(MAX_LINE_BYTES + 1)
+            yield None
             continue
-        lines.append(chunk)
+        yield chunk
 
 
 def summarize(stream: BinaryIO, out: TextIO) -> None:
-    """統計擷取失敗並輸出固定格式摘要；不輸出任何輸入原文。"""
-    lines, oversized = read_lines(stream)
+    """逐行統計擷取失敗並輸出固定格式摘要；只保留固定分類計數，不輸出任何輸入原文。"""
+    oversized = 0
     malformed = 0
     other_events = 0
     combos: Counter[tuple[str, str, str]] = Counter()
-    for raw in lines:
+    for raw in bounded_lines(stream):
+        if raw is None:
+            oversized += 1
+            continue
         if not raw.strip():
             continue
         try:
@@ -128,8 +133,14 @@ def summarize(stream: BinaryIO, out: TextIO) -> None:
         ] += 1
 
     total = sum(combos.values())
+    # 階段合計另含服務已正規化的字面值 unknown；每筆只歸入一個明細，不會重複計數。
+    unresolved_values = (
+        (MISSING, UNKNOWN),
+        (MISSING, UNKNOWN),
+        (MISSING, UNKNOWN, "unknown"),
+    )
     unresolved = [
-        sum(count for combo, count in combos.items() if combo[field] in (MISSING, UNKNOWN))
+        sum(count for combo, count in combos.items() if combo[field] in unresolved_values[field])
         for field in range(3)
     ]
     out.write("擷取失敗摘要（只統計 extraction_failed 事件）\n")
@@ -152,7 +163,8 @@ def summarize(stream: BinaryIO, out: TextIO) -> None:
     for value in present:
         text, anchor = GUIDANCE[value]
         out.write(f"- {value}：{text}見 OPERATIONS.md#{anchor}\n")
-    if unresolved[1] or unresolved[2]:
+    # 字面值 unknown 已有固定指引，只有白名單外或缺漏的值才需要提示核對來源。
+    if any(value in (MISSING, UNKNOWN) for combo in combos for value in combo[1:]):
         out.write("- 未知或未提供的原因／階段沒有固定對照，請核對日誌來源與服務版本。\n")
 
 

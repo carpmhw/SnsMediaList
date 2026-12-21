@@ -1,10 +1,15 @@
 """以合成標準輸入驗證管理者離線擷取失敗摘要：只計固定分類，不回顯任何輸入原文。"""
 
+import importlib.util
+import io
 import json
 import re
 import subprocess
 import sys
+import tracemalloc
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 from tests.test_operations_docs import _github_heading_anchors
 
@@ -165,3 +170,138 @@ def test_every_whitelisted_value_has_guidance() -> None:
     guidance = stdout.partition("排查方向")[2]
     for value in (*EXTRACTION_REASON_CODES, *FAILURE_STAGES):
         assert re.search(rf"^- {value}：", guidance, re.MULTILINE), value
+
+
+def load_module() -> ModuleType:
+    """以檔案路徑載入摘要工具模組，供同程序觀察讀取順序。"""
+    spec = importlib.util.spec_from_file_location("summarize_extraction_failures", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class RecordingStream:
+    """依序提供預先準備的行，並把每次讀取記入共用事件清單。"""
+
+    def __init__(self, lines: list[bytes], events: list[str]) -> None:
+        """保存待提供的行與事件紀錄。"""
+        self.lines = list(lines)
+        self.events = events
+
+    def readline(self, _limit: int = -1) -> bytes:
+        """記錄一次讀取並回傳下一行；讀完回傳空位元組。"""
+        self.events.append("read")
+        return self.lines.pop(0) if self.lines else b""
+
+
+def test_each_line_is_classified_before_reading_the_next(monkeypatch: Any) -> None:
+    """逐行消費：每讀一行即完成分類，不先讀完整份輸入。"""
+    module = load_module()
+    events: list[str] = []
+    original = module.json.loads
+
+    def recording_loads(text: str) -> object:
+        """記錄解析時機後交給原本的 json.loads。"""
+        events.append("parse")
+        return original(text)
+
+    monkeypatch.setattr(module.json, "loads", recording_loads)
+    lines = [(failure() + "\n").encode() for _ in range(3)]
+    out = io.StringIO()
+    module.summarize(RecordingStream(lines, events), out)
+    assert events == ["read", "parse", "read", "parse", "read", "parse", "read"]
+    assert "擷取失敗事件：3" in out.getvalue()
+
+
+def padded(length: int) -> bytes:
+    """建立內容恰為指定位元組數（不含換行）的合法失敗事件行。"""
+    base = failure().encode()
+    return base + b" " * (length - len(base))
+
+
+def test_line_length_boundary_and_oversized_tail() -> None:
+    """恰為上限的行正常計入；超過一位元組即整行略過，看似合法的尾段不計，下一行照常統計。"""
+    tail = failure(reason_code="upstream_rate_limited").encode()
+    data = b"\n".join(
+        [
+            padded(16384),
+            padded(16385),
+            b"x" * 16384 + tail,
+            failure(reason_code="capacity_exceeded").encode(),
+            padded(16384),
+        ]
+    )
+    stdout, stderr = summarize(data)
+    assert "擷取失敗事件：3" in stdout
+    assert "略過：格式錯誤 0、超長 2" in stdout
+    assert "upstream_rate_limited" not in stdout
+    assert row(stdout, 1, "instagram", "capacity_exceeded", "extractor_platform_error")
+    assert stderr == ""
+
+
+def test_oversized_last_line_without_newline_is_skipped_once() -> None:
+    """沒有換行結尾的超長最後一行只計一次超長，不影響先前的統計。"""
+    data = (failure() + "\n").encode() + b"y" * 40000
+    stdout, _stderr = summarize(data)
+    assert "擷取失敗事件：1" in stdout
+    assert "略過：格式錯誤 0、超長 1" in stdout
+
+
+class LazyEvents:
+    """惰性逐行產生等長事件；每行都是新物件，排除預先建構輸入對量測的影響。"""
+
+    def __init__(self, count: int) -> None:
+        """設定要產生的事件行數。"""
+        self.left = count
+        self.line = (failure() + "\n").encode()
+
+    def readline(self, _limit: int = -1) -> bytes:
+        """每次產生一行新的位元組物件，用完回傳空位元組。"""
+        if self.left == 0:
+            return b""
+        self.left -= 1
+        return bytes(bytearray(self.line))
+
+
+def test_peak_allocation_does_not_grow_with_event_count() -> None:
+    """千筆與十萬筆的配置峰值相近，且計數精確。"""
+    module = load_module()
+    peaks: dict[int, int] = {}
+    for count in (1_000, 100_000):
+        out = io.StringIO()
+        tracemalloc.start()
+        module.summarize(LazyEvents(count), out)
+        peaks[count] = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        assert f"擷取失敗事件：{count}" in out.getvalue()
+    assert peaks[100_000] < peaks[1_000] + 64 * 1024
+    assert peaks[100_000] < 256 * 1024
+
+
+def test_unknown_stage_total_includes_server_normalized_value() -> None:
+    """五筆階段依序為 unknown、非法值、缺漏、null、已知：未知或缺漏共四筆，明細仍可區分。"""
+    lines = [
+        failure(failure_stage="unknown"),
+        failure(failure_stage="PRIVATE_SENTINEL"),
+        failure(failure_stage=None),
+        json.dumps({**json.loads(failure()), "failure_stage": None}),
+        failure(failure_stage="extractor_timeout"),
+    ]
+    stdout, stderr = summarize(lines)
+    assert "擷取失敗事件：5" in stdout
+    assert "未知或缺漏值：平台 0、原因 0、階段 4" in stdout
+    assert row(stdout, 1, "instagram", "story_unavailable", "unknown")
+    assert row(stdout, 1, "instagram", "story_unavailable", "（未知）")
+    assert row(stdout, 2, "instagram", "story_unavailable", "（未提供）")
+    assert row(stdout, 1, "instagram", "story_unavailable", "extractor_timeout")
+    guidance = stdout.partition("排查方向")[2]
+    assert re.search(r"^- unknown：", guidance, re.MULTILINE)
+    assert "PRIVATE_SENTINEL" not in stdout + stderr
+
+
+def test_unresolved_totals_are_weighted_by_event_count() -> None:
+    """同一分類的多筆事件依筆數加總，而非只算一種組合。"""
+    stdout, _stderr = summarize([failure(failure_stage="unknown")] * 3 + [failure()])
+    assert "未知或缺漏值：平台 0、原因 0、階段 3" in stdout
+    assert row(stdout, 3, "instagram", "story_unavailable", "unknown")

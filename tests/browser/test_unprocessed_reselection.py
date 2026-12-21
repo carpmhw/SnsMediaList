@@ -242,3 +242,77 @@ def test_reselect_fits_narrow_touch_screens(page: Page, base_url: str, width: in
     reselect.focus()
     page.keyboard.press("Enter")
     assert checked(page) == [False, False, True, True, True]
+
+
+def expire_item(page: Page, item: str, via: str) -> None:
+    """以單檔下載預檢或檢視回報指定項目參照過期。"""
+    number = int(item.rsplit("-", 1)[1]) + 1
+    if via == "download":
+        page.route(
+            f"**/api/media/{item}/download",
+            lambda route: route.fulfill(status=410, json={"code": "token_expired"}),
+        )
+        page.get_by_role("button", name=f"下載項目 {number:02d}，第 1 組", exact=True).click()
+        expect(page.locator(".media-card").nth(number - 1)).to_have_attribute(
+            "data-reference", "expired"
+        )
+    else:
+        page.route(
+            f"**/api/media/{item}/view",
+            lambda route: route.fulfill(
+                status=404, headers={"X-SNS-Error-Code": "token_not_found"}, body=b""
+            ),
+        )
+        page.get_by_role("button", name=f"檢視項目 {number:02d}，第 1 組", exact=True).click()
+        expect(page.locator("#viewer-recovery")).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(page.locator("#media-viewer")).to_be_hidden()
+
+
+@pytest.mark.parametrize("via", ["download", "view"])
+def test_confirmed_expiry_removes_item_from_reselection(
+    page: Page, base_url: str, via: str
+) -> None:
+    """第四項後來確認過期：數量由三變二，只選第三與第五項，摘要與手動選取不被改寫。"""
+    requests = stop_mixed_batch(page, base_url)
+    summary = page.locator(".download-summary").inner_text()
+    expire_item(page, "item-3", via)
+    reselect = page.get_by_role("button", name=RESELECT, exact=True)
+    expect(reselect).to_have_text("選取未處理項目（2）")
+    assert checked(page) == [True, True, True, True, True]
+    expect(page.locator(".download-summary")).to_have_text(summary)
+    requests.clear()
+    reselect.click()
+    assert checked(page) == [False, False, True, False, True]
+    expect(page.locator("#quick-actions-summary")).to_contain_text("已選 2 / 5")
+    page.get_by_role("button", name="檢視項目 05，第 1 組", exact=True).click()
+    expect(page.locator("#viewer-selected")).to_be_checked()
+    page.keyboard.press("Escape")
+    assert [entry for entry in requests if "download" in entry or "GET" in entry] == []
+
+
+def test_all_candidates_expired_hides_reselect_and_reanalysis_resets(
+    page: Page, base_url: str
+) -> None:
+    """候選全部確認過期即隱藏入口；重新分析成功後新結果不繼承失效標記。"""
+    stop_mixed_batch(page, base_url)
+    for item in ("item-2", "item-3", "item-4"):
+        expire_item(page, item, "download")
+    expect(page.get_by_role("button", name=RESELECT, exact=True)).to_be_hidden()
+    page.get_by_role("button", name="重新分析此項，第 1 組", exact=True).click()
+    expect(page.locator(".selection-summary")).to_have_text("0 / 5 已選取")
+    expect(page.locator(".media-card[data-reference='expired']")).to_have_count(0)
+    expect(page.get_by_role("button", name=RESELECT, exact=True)).to_have_count(0)
+
+
+def test_preview_failure_or_estimate_does_not_change_candidates(page: Page, base_url: str) -> None:
+    """只有預估到期或預覽失敗而沒有下載／檢視失效證據時，重選數量不變。"""
+    stop_mixed_batch(page, base_url)
+    page.evaluate(
+        "() => document.querySelectorAll('.media-card .media-visual img')"
+        ".forEach(img => img.dispatchEvent(new Event('error')))"
+    )
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(page.get_by_role("button", name=RESELECT, exact=True)).to_have_text(
+        "選取未處理項目（3）"
+    )

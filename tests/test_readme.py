@@ -123,9 +123,12 @@ def test_readme_documents_bounded_client_side_batch_workflow() -> None:
         "已中斷加未開始",
         "不會自動刪除",
         "選取未處理項目",
+        "之後若以單檔「下載」或檢視確認某項參照過期，該項會從候選移除",
         "連結預估約剩",
         "最後 60 秒",
         "不會自動重新分析",
+        "重新分析尚未完成時，此組的「下載選取項目」、固定列下載與「重試失敗項目」都暫停",
+        "此組下載進行中（含挑選資料夾）則無法提前重新分析",
     ):
         assert required_text in readme
 
@@ -171,7 +174,7 @@ def test_readme_error_guidance_matches_web_messages() -> None:
     script = (PROJECT_ROOT / "src/sns_media_list/static/app.js").read_text(encoding="utf-8")
     section = readme.partition("## 常見錯誤")[2].partition("\n## ")[0]
     rows = {
-        "local_rate_limited": "等候進行中的分析完成",
+        "local_rate_limited": "分析請求額度或同時處理數已達上限",
         "upstream_rate_limited": "過幾分鐘再重試",
         "platform_authentication_failed": "核對平台登入設定",
         "capacity_exceeded": "連結到期釋放",

@@ -282,3 +282,121 @@ def test_reanalysis_is_disabled_while_another_analysis_runs(page: Page, base_url
     held[0].fulfill(content_type="application/json", body=json.dumps(workflow.SUCCESS_PAYLOAD))
     expect(page.locator(".result-group")).to_have_count(2)
     expect(reanalyze).to_be_enabled()
+
+
+def count_pickers(page: Page) -> None:
+    """包住資料夾挑選器以計算呼叫次數，不改變其行為。"""
+    page.evaluate(
+        "() => { window.pickerCount = 0; const pick = window.showDirectoryPicker;"
+        " window.showDirectoryPicker = (...a) => { window.pickerCount += 1;"
+        " return pick(...a); }; }"
+    )
+
+
+def test_pending_reanalysis_blocks_group_downloads_and_retry(page: Page, base_url: str) -> None:
+    """提前重新分析回應前，本組工具列、固定列與失敗重試都無法啟動挑選器或媒體請求。"""
+    folder.install_sink(page)
+    requests = open_results(page, base_url, {SOURCE: "30"})
+    group = page.locator(".result-group")
+    group.get_by_role("button", name="全選", exact=True).click()
+    broken = [True]
+
+    def fail_first_get(route: Route) -> None:
+        """第一次 GET 以固定錯誤回應，建立可重試的失敗項目。"""
+        if route.request.method == "GET" and broken:
+            broken.clear()
+            route.fulfill(status=502, json={"code": "upstream_media_invalid"})
+        else:
+            route.fallback()
+
+    page.route("**/api/media/**/download", fail_first_get)
+    download = group.get_by_role("button", name="下載選取項目", exact=True)
+    download.click()
+    retry = group.get_by_role("button", name="重試失敗項目，第 1 組", exact=True)
+    expect(retry).to_be_visible()
+    answer_dialogs(page, accept=True)
+    held: list[Route] = []
+    page.route("**/api/extractions", lambda route: held.append(route), times=1)
+    group.get_by_role("button", name=REANALYZE, exact=True).click()
+    page.wait_for_function("document.querySelector('.group-status').textContent.includes('正在')")
+    assert len(held) == 1
+    requests.clear()
+    count_pickers(page)
+    expect(download).to_be_disabled()
+    expect(retry).to_be_disabled()
+    download.dispatch_event("click")
+    retry.dispatch_event("click")
+    quick = page.locator("#quick-download")
+    expect(quick).to_have_attribute("aria-disabled", "true")
+    quick.click(force=True)
+    quick.focus()
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(200)
+    assert page.evaluate("window.pickerCount") == 0
+    assert requests == []
+    held[0].fulfill(status=503, json={"code": "local_rate_limited"})
+    expect(group.locator(".group-status")).to_have_text("重新分析失敗。")
+    expect(group.locator(".selection-summary")).to_have_text("1 / 1 已選取")
+    expect(download).to_be_enabled()
+    expect(retry).to_be_enabled()
+    expect(quick).to_have_attribute("aria-disabled", "false")
+    expect(group.locator(".download-failures li")).to_have_count(1)
+
+
+def test_pending_picker_blocks_reanalysis_until_cancelled(page: Page, base_url: str) -> None:
+    """挑選資料夾期間無法提前重新分析；取消挑選後恢復。"""
+    page.add_init_script(f"({folder.PICKER_SETUP})();")
+    open_results(page, base_url, {SOURCE: "30"})
+    group = page.locator(".result-group")
+    group.get_by_role("button", name="全選", exact=True).click()
+    group.get_by_role("button", name="下載選取項目", exact=True).click()
+    reanalyze = group.get_by_role("button", name=REANALYZE, exact=True)
+    expect(reanalyze).to_be_disabled()
+    page.evaluate("window.rejectPicker(new DOMException('cancel', 'AbortError'))")
+    expect(group.get_by_role("button", name="下載選取項目", exact=True)).to_be_enabled()
+    expect(reanalyze).to_be_enabled()
+
+
+def test_successful_reanalysis_allows_new_download_after_reselect(
+    page: Page, base_url: str
+) -> None:
+    """成功後依新結果重設選取，重新勾選即可下載。"""
+    requests = open_results(page, base_url, {SOURCE: "30"})
+    group = page.locator(".result-group")
+    group.get_by_role("button", name="全選", exact=True).click()
+    answer_dialogs(page, accept=True)
+    reply_next_extraction(page, ttl="600")
+    group.get_by_role("button", name=REANALYZE, exact=True).click()
+    expect(note(group)).to_have_text(NORMAL.format(10))
+    download = group.get_by_role("button", name="下載選取項目", exact=True)
+    expect(download).to_be_disabled()
+    group.get_by_role("button", name="全選", exact=True).click()
+    expect(download).to_be_enabled()
+    requests.clear()
+    download.click()
+    expect(group.locator(".download-summary")).to_contain_text("1 個下載已開始")
+    assert requests == ["HEAD:media"]
+
+
+def test_clear_during_reanalysis_does_not_block_new_results(page: Page, base_url: str) -> None:
+    """更新中清空工作區後，舊回應的清理不影響之後分析的新組，新組可正常下載。"""
+    requests = open_results(page, base_url, {SOURCE: "30"})
+    group = page.locator(".result-group")
+    held: list[Route] = []
+    page.route("**/api/extractions", lambda route: held.append(route), times=1)
+    group.get_by_role("button", name=REANALYZE, exact=True).click()
+    page.wait_for_function("document.querySelector('.group-status').textContent.includes('正在')")
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.get_by_role("button", name="清空工作區", exact=True).click()
+    expect(page.locator(".result-group")).to_have_count(0)
+    held[0].fulfill(status=503, json={"code": "local_rate_limited"})
+    expect(page.locator("#analyze-button")).to_be_enabled()
+    page.fill("#post-url", "https://x.com/creator/status/2")
+    page.click("#analyze-button")
+    fresh = page.locator(".result-group")
+    expect(fresh).to_have_count(1)
+    fresh.get_by_role("button", name="全選", exact=True).click()
+    requests.clear()
+    fresh.get_by_role("button", name="下載選取項目", exact=True).click()
+    expect(fresh.locator(".download-summary")).to_contain_text("1 個下載已開始")
+    assert requests == ["HEAD:media"]
