@@ -749,6 +749,57 @@ uv run python scripts/security_gate.py --image '<candidate-image>'
 uv run --locked --extra dev pytest -q tests/test_readme.py tests/test_operations_docs.py tests/test_manual_smoke.py tests/test_mcp_smoke.py
 ```
 
+## 媒體資源基準
+
+`scripts/benchmark_media_resources.py` 在本機以合成負載量測前端操作耗時與服務程序成本，用於重構前後同機對照。它只啟動 `tests/integration/benchmark_server.py`（正式 app factory 加合成 extractor 與媒體來源），不連線任何平台、不讀 Cookie，也不調整正式服務參數或新增常駐監控。量測伺服器只放寬限流時間窗與 token 容量，讓同一程序可連續跑完所有樣本。
+
+前置條件：
+
+- Linux（以 `/proc` 取樣服務程序），可用的 repository checkout 與 dev 相依套件。
+- 以專案鎖定的 CLI 安裝 Chromium：`uv run --locked --extra dev playwright install chromium`。
+- 量測期間避免其他高負載工作；基準與候選須在同一主機、同一執行環境下執行。
+
+| 案例 | 負載 | 主要數值 |
+| --- | --- | --- |
+| `first_preview` | 單篇十張圖 | 送出至首張預覽可見、全部預覽完成 |
+| `story_list` | 二十則 Story 清單 | 同上 |
+| `group_switch` | 批次五組、各十張圖 | 全部預覽完成、依序切到每組的定位耗時（減少動態效果） |
+| `video_stream` | 128 MiB 分段產生的影片 | 資料夾下載串流到只計數的接收端，耗時與實際位元組數 |
+| `analyze_clear` | 分析後立即清空，三十輪 | 每輪清空後固定等待兩秒的常駐記憶體、仍在途的請求與下載租約 |
+
+每個案例使用獨立伺服器程序，先預熱一輪，再取五輪有效樣本。每輪另記服務 CPU 時間（起迄累計差）與每 100 ms 取樣的峰值常駐記憶體。執行單一案例：
+
+```bash
+uv run --locked --extra dev python scripts/benchmark_media_resources.py run \
+  --case first_preview --output "${TMPDIR:-/tmp}/sns-media-benchmarks/baseline.json"
+```
+
+`--case` 可重複指定，或用 `--case all` 依序執行五案（`analyze_clear` 單案約需七分鐘）。報告只含環境摘要（主機名稱只記雜湊）、修訂版、負載參數、各輪原始數值與中位數，不含 token、網址或伺服器日誌。請求數、預覽數、傳輸位元組數不符，或取樣不足，都視為無效樣本：工具以非零狀態結束且不寫出報告。中途按 Ctrl-C 或收到終止訊號時，會停止伺服器與瀏覽器並刪除暫存目錄，同樣不寫出報告。
+
+### 比較與複測
+
+```bash
+uv run --locked --extra dev python scripts/benchmark_media_resources.py compare \
+  "${TMPDIR:-/tmp}/sns-media-benchmarks/baseline.json" \
+  "${TMPDIR:-/tmp}/sns-media-benchmarks/candidate.json"
+```
+
+比較一律由各輪原始數值重算中位數，逐項列出「基準 → 候選（差異百分比）」。退出碼：`0` 全部可比較且無待複測項，`1` 有待複測項，`2` 有無法比較的項目（兩者並存時為 `2`）。
+
+- **無法比較**：環境欄位（作業系統、核心、架構、Python、CPU 數、主機雜湊、Chromium、Playwright）或取樣設定不同時，全部案例都不比較；負載參數不同（例如影片大小）時該案例不比較；任一輪缺少某指標時該指標不比較。這些情況都不輸出改善比例。只有修訂版與服務版本允許不同，因為它們是要對照的對象。
+- **待複測**：耗時、CPU 時間或峰值常駐記憶體的中位數增加超過 20% 時標記「待複測」，例如首張預覽從 500 增為 650 毫秒會顯示 `+30.0%`。基準為零時只列絕對差。
+- **未釋放工作**：`analyze_clear` 的未釋放請求與租約只列絕對數，候選任一輪大於零即標記待複測，不以百分比表示。
+
+標記待複測時，先在同一主機重跑基準與候選各一次（建議交錯執行），兩次都超過門檻才視為回歸。比較結果只作為後續調整依據，工具不會自動修改正式併發、預覽或限流設定。
+
+量測限制：
+
+- CPU 時間來自 `/proc` 的累計 tick，解析度通常為 10 ms；短案例（如 `first_preview`）的 CPU 差異容易落在雜訊內，應搭配多輪原始數值判讀。
+- 常駐記憶體每 100 ms 取樣一次，短於取樣間隔的峰值可能漏記；每輪起迄另補一次讀值。
+- 瀏覽器耗時在頁面內以 `performance.now()` 計時，切組以 `requestAnimationFrame` 輪詢定位，解析度約一個畫面更新週期。
+- `analyze_clear` 的服務程序在各輪之間保留尚未過期的 token，後段樣本的常駐記憶體可能略高；比較時兩邊條件相同。
+- 合成負載不含真實平台延遲與網路變化，不代表實際使用速度。
+
 <a id="owner-controlled-manual-smoke-tests"></a>
 ## 人工 smoke 驗證
 

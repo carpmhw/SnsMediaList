@@ -566,3 +566,44 @@ def test_offline_failure_summary_example_reproduces_documented_output() -> None:
     )
     assert result.stdout.decode() == expected.group(1)
     assert result.stderr == b""
+
+
+def test_media_benchmark_section_documents_prerequisites_and_command() -> None:
+    """媒體資源基準段落須列出前置條件、五個案例與可直接執行的單案指令。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("## 媒體資源基準")[2].partition("\n## ")[0]
+    for text in (
+        "Linux",
+        "playwright install chromium",
+        "同一主機",
+        "先預熱一輪，再取五輪有效樣本",
+        "不寫出報告",
+        "不含 token",
+        "不調整正式服務參數",
+    ):
+        assert text in section, text
+    for case in ("first_preview", "story_list", "group_switch", "video_stream", "analyze_clear"):
+        assert f"`{case}`" in section, case
+    assert "scripts/benchmark_media_resources.py run" in section
+    assert "--case first_preview --output" in section
+
+
+def test_media_benchmark_comparison_documents_retest_and_limits() -> None:
+    """比較段落須說明退出碼、無法比較條件、20% 待複測門檻、同機複測與量測限制。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("### 比較與複測")[2].partition("\n## ")[0]
+    for text in (
+        "scripts/benchmark_media_resources.py compare",
+        "`0`",
+        "`1`",
+        "`2`",
+        "無法比較",
+        "超過 20%",
+        "+30.0%",
+        "只列絕對差",
+        "同一主機重跑",
+        "不會自動修改正式併發",
+        "10 ms",
+        "100 ms",
+    ):
+        assert text in section, text
