@@ -1117,6 +1117,28 @@ body:has(#media-viewer[open]) .quick-actions {
   font-size: 0.84rem;
 }
 
+.download-state {
+  margin: 0;
+  border-left: 1px solid var(--line);
+  padding-left: 9px;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.download-state[hidden] {
+  display: none;
+}
+
+.download-state[data-state="saved"] {
+  border-left-color: var(--success);
+  color: var(--success);
+}
+
+.download-state[data-state="failed"] {
+  border-left-color: var(--danger);
+  color: var(--danger);
+}
+
 .media-card:has(.media-selection:checked) {
   border-color: var(--accent);
   outline: 2px solid var(--accent);

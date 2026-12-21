@@ -119,6 +119,10 @@ def test_readme_documents_bounded_client_side_batch_workflow() -> None:
         "單檔百分比",
         "原生下載",
         "背景",
+        "已交給瀏覽器",
+        "已中斷加未開始",
+        "不會自動刪除",
+        "選取未處理項目",
     ):
         assert required_text in readme
 

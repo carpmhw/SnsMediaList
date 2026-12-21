@@ -170,6 +170,8 @@ SINK_SETUP = """
 (options) => {
   window.files = {};
   window.diskEvents = [];
+  // 公開同一份選項，讓測試可在批次中途才延後某項磁碟操作。
+  window.sinkOptions = options;
   /** 讓指定操作可由測試延後完成或注入固定失敗。 */
   async function gate(operation) {
     if (options.fail === operation) throw new DOMException('private-path', 'NotAllowedError');
@@ -606,6 +608,96 @@ def test_stop_during_successful_close_counts_saved_file(page: Page, base_url: st
     assert page.evaluate("window.files['media-0.jpg'].bytes") == list(b"fixture-bytes")
     expect(page.locator(".download-summary")).to_contain_text("已儲存 1，失敗 0，未處理 1")
     assert requests == ["HEAD", "GET"]
+    states = page.locator(".media-card .download-state")
+    expect(states).to_have_text(["選取下載：已儲存", "選取下載：未開始"])
+
+
+def item_states(page: Page) -> list[str]:
+    """讀取每張卡片可見的選取下載結果文字，依來源順序回傳。"""
+    return page.locator(".media-card .download-state").all_inner_texts()
+
+
+def test_stopped_batch_marks_each_item_and_matches_summary(page: Page, base_url: str) -> None:
+    """五項混合：儲存、傳輸失敗、寫入中停止、兩項未開始；摘要與逐項總數相符。"""
+    install_sink(page)
+    prepare(page, base_url, count=5)
+    held: list[Route] = []
+
+    def media(route: Route) -> None:
+        """第 2 項 GET 失敗；第 3 項預檢暫留，以便在其寫入時才延後磁碟。"""
+        method = route.request.method
+        if "item-1" in route.request.url and method == "GET":
+            route.fulfill(status=502, json={"code": "upstream_media_invalid"})
+        elif "item-2" in route.request.url and method == "HEAD" and not held:
+            held.append(route)
+        else:
+            head = method == "HEAD"
+            route.fulfill(status=204 if head else 200, body=b"" if head else b"ok")
+
+    page.route("**/api/media/**/download", media)
+    page.get_by_role("button", name="下載選取項目", exact=True).click()
+    page.wait_for_function("window.files['media-0.jpg']?.closed")
+    page.wait_for_timeout(100)
+    assert len(held) == 1
+    page.evaluate("window.sinkOptions.hold = 'write'")
+    held[0].fulfill(status=204, body=b"")
+    page.wait_for_function("window.diskEvents.filter(event => event === 'write').length === 2")
+    expect(page.locator(".media-card").nth(2).locator(".download-state")).to_have_text(
+        "選取下載：進行中"
+    )
+    page.get_by_role("button", name="停止下載", exact=True).click()
+    page.evaluate("window.releaseDisk()")
+    expect(page.get_by_role("button", name="下載選取項目", exact=True)).to_be_enabled()
+    expect(page.locator(".download-summary")).to_contain_text("已儲存 1，失敗 1，未處理 3")
+    assert item_states(page) == [
+        "選取下載：已儲存",
+        "選取下載失敗：傳輸錯誤",
+        "選取下載：已中斷",
+        "選取下載：未開始",
+        "選取下載：未開始",
+    ]
+    failures = page.locator(".download-failures li")
+    expect(failures).to_have_count(1)
+    expect(failures.first).to_contain_text("項目 02")
+    expect(failures.first).to_contain_text("傳輸錯誤")
+    assert page.evaluate("window.files['media-2.jpg'].closed") is False
+    assert "media-3.jpg" not in page.evaluate("Object.keys(window.files)")
+
+
+@pytest.mark.parametrize("operation", ["create", "write"])
+def test_disk_failure_reason_is_safe_and_stops_remaining(
+    page: Page, base_url: str, operation: str
+) -> None:
+    """權限錯誤只標權限原因，不洩漏底層訊息；其後項目維持未開始。"""
+    install_sink(page, fail=operation)
+    prepare(page, base_url)
+    page.get_by_role("button", name="下載選取項目").click()
+    expect(page.get_by_role("button", name="下載選取項目")).to_be_enabled()
+    assert item_states(page) == ["選取下載失敗：沒有資料夾或檔案權限", "選取下載：未開始"]
+    assert "private-path" not in page.locator("#results").inner_text()
+
+
+def test_unknown_write_failure_uses_generic_write_reason(page: Page, base_url: str) -> None:
+    """無可用檔名等非權限磁碟錯誤只顯示寫入失敗。"""
+    install_sink(page)
+    prepare(page, base_url, count=1)
+    page.evaluate(
+        "() => { window.testDirectory.getFileHandle = async () => {"
+        " throw new DOMException('private-path', 'InvalidStateError'); }; }"
+    )
+    page.get_by_role("button", name="下載選取項目").click()
+    expect(page.get_by_role("button", name="下載選取項目")).to_be_enabled()
+    assert item_states(page) == ["選取下載失敗：無法寫入檔案"]
+
+
+def test_native_batch_marks_started_not_saved(page: Page, base_url: str) -> None:
+    """原生模式只標示已交給瀏覽器，不得顯示已儲存。"""
+    page.add_init_script("window.showDirectoryPicker = undefined;")
+    prepare(page, base_url)
+    page.get_by_role("button", name="下載選取項目").click()
+    expect(page.locator(".download-summary")).to_contain_text("2 個下載已開始")
+    assert item_states(page) == ["選取下載：已交給瀏覽器", "選取下載：已交給瀏覽器"]
+    assert "已儲存" not in page.locator("#results").inner_text()
 
 
 def test_stop_preserves_earlier_expired_token_recovery(page: Page, base_url: str) -> None:

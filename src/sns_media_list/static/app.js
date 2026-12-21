@@ -106,6 +106,24 @@ const ERROR_MESSAGES = {
   token_not_found: '下載參照已不可用，請重新分析內容。',
 };
 
+// 卡片上的選取下載結果；原生交付刻意只說交給瀏覽器，不宣稱已儲存。
+const DOWNLOAD_STATE_TEXT = {
+  pending: '選取下載：未開始',
+  running: '選取下載：進行中',
+  saved: '選取下載：已儲存',
+  started: '選取下載：已交給瀏覽器',
+  interrupted: '選取下載：已中斷',
+};
+
+// 只列有證據的失敗原因；無法歸類時使用通用訊息，不顯示底層錯誤內容。
+const DOWNLOAD_FAILURE_TEXT = {
+  expired: '下載參照已過期',
+  transfer: '傳輸錯誤',
+  permission: '沒有資料夾或檔案權限',
+  write: '無法寫入檔案',
+  unknown: '無法完成',
+};
+
 /**
  * 依首次出現順序解析非空白 URL（去頭尾空白後完全相等才算重複），並保留整批驗證錯誤。
  * 另回傳不受上限截斷的唯一清單與重複、空白行計數，供提示與整理共用同一份解析。
@@ -1033,7 +1051,11 @@ function renderMediaCard(group, media, index, groupNumber) {
   actions.className = 'media-actions';
   actions.append(viewButton, downloadButton);
   fileRow.append(filename, copyButton, copyFeedback);
-  body.append(fileRow, createMediaMetadata(media, index, group.payload), actions);
+  // 逐項結果以一般文字呈現，不設 live region，避免批次中逐項重複朗讀。
+  const downloadState = document.createElement('p');
+  downloadState.className = 'download-state';
+  downloadState.hidden = true;
+  body.append(fileRow, createMediaMetadata(media, index, group.payload), downloadState, actions);
   card.append(visual, body);
   return card;
 }
@@ -1105,11 +1127,29 @@ function createSelectionToolbar(group, groupNumber) {
     downloadSelectedMedia(group, group.downloadFailures.filter(item => !item.expired).map(item => item.index));
   });
   failureBox.append(failureTitle, failureList, retryFailures);
-  toolbar.append(summary, downloadSelected, stopDownload, downloadSummary, downloadDetail, downloadProgress, failureBox);
+  const reselect = document.createElement('button');
+  reselect.type = 'button';
+  reselect.className = 'reselect-unprocessed';
+  reselect.hidden = true;
+  reselect.setAttribute('aria-label', `選取未處理項目，第 ${groupNumber} 組`);
+  /**
+   * 只以已中斷及未開始的項目取代本組選取；刻意不啟動下載、不沿用前批資料夾授權，
+   * 確定失敗或過期項目另由重試或重新分析處理。訊息只寫入群組狀態區一次。
+   */
+  reselect.addEventListener('click', () => {
+    const indices = unprocessedIndices(group);
+    group.selectedIndices = new Set(indices);
+    updateSelectionUi(group);
+    setGroupStatus(group, `已選取 ${indices.length} 個未處理項目；按「下載選取項目」並重新選擇資料夾才會開始。`);
+  });
+  toolbar.append(
+    summary, downloadSelected, stopDownload, downloadSummary, downloadDetail, downloadProgress, failureBox, reselect,
+  );
   group.downloadFailures = [];
   group.failureBox = failureBox;
   group.failureList = failureList;
   group.retryFailuresButton = retryFailures;
+  group.reselectButton = reselect;
   group.selectionSummary = summary;
   group.downloadSelectedButton = downloadSelected;
   group.downloadSummary = downloadSummary;
@@ -1138,6 +1178,7 @@ function updateSelectionUi(group) {
   group.selectionSummary.textContent = `${selected} / ${group.payload.media.length} 已選取`;
   group.downloadSelectedButton.disabled = selected === 0 || Boolean(group.downloadRun);
   group.retryFailuresButton.disabled = Boolean(group.downloadRun);
+  group.reselectButton.disabled = Boolean(group.downloadRun);
   for (const checkbox of group.root.querySelectorAll('.media-selection')) {
     checkbox.checked = group.selectedIndices.has(Number(checkbox.dataset.mediaIndex));
   }
@@ -1311,6 +1352,10 @@ async function downloadToFolder(run, media) {
     // close 成功即已提交；即使此時停止，仍回報本檔成功，由 caller 決定是否繼續。
   } catch (error) {
     run.fatal ||= diskOperation && !run.stopped;
+    // 依失敗發生的階段歸類：磁碟階段再分權限與寫入，其餘皆為預檢或傳輸階段。
+    run.failureReason = diskOperation
+      ? (error?.name === 'NotAllowedError' || error?.name === 'SecurityError' ? 'permission' : 'write')
+      : 'transfer';
     throw error;
   } finally {
     if (reader) {
@@ -1337,6 +1382,8 @@ async function downloadToFolder(run, media) {
  * 依能力選擇資料夾或原生模式，固定快照、來源順序與群組狀態；計數放在 run 上供固定操作列讀取。
  * 傳入 retryIndices 時只處理該失敗快照而不讀勾選。批次結束後記下確定失敗的項目索引與原因，
  * 已啟動、已儲存、停止時進行中及未處理的項目都不列入；取消選資料夾則保留前次清單。
+ * 每項另記最近一次結果（未開始、進行中、已儲存／已交給瀏覽器、已中斷或失敗原因），
+ * 摘要中的未處理數即為本批已中斷加未開始的項目數。
  */
 async function downloadSelectedMedia(group, retryIndices = null) {
   if (group.downloadRun) {
@@ -1367,6 +1414,10 @@ async function downloadSelectedMedia(group, retryIndices = null) {
       // 必須在點擊的使用者啟動期間呼叫 picker，不得先 await 預檢。
       run.directory = await window.showDirectoryPicker({ mode: 'readwrite' });
       assertDownloadActive(run);
+    }
+    // 資料夾模式到取得授權後才初始化，取消挑選時保留先前各項結果；本批以外的項目不受影響。
+    for (const index of indices) setDownloadState(run, index, 'pending');
+    if (run.directory) {
       group.stopDownloadButton.hidden = false;
       group.stopDownloadButton.disabled = false;
       updateQuickActions();
@@ -1377,6 +1428,8 @@ async function downloadSelectedMedia(group, retryIndices = null) {
       if (run.directory) {
         group.downloadSummary.textContent = `資料夾模式：已儲存 ${run.started} / ${selectedMedia.length}，失敗 ${run.unavailable}。`;
       }
+      setDownloadState(run, indices[index], 'running');
+      let completed = false;
       try {
         if (run.directory) {
           await downloadToFolder(run, media);
@@ -1384,6 +1437,9 @@ async function downloadSelectedMedia(group, retryIndices = null) {
           await preflightAndStartDownload(media, run.controller?.signal, () => assertDownloadActive(run));
         }
         run.started += 1;
+        completed = true;
+        // close 成功後即使已按停止也算已儲存，須在檢查停止前記錄。
+        setDownloadState(run, indices[index], run.directory ? 'saved' : 'started');
         assertDownloadActive(run);
         group.downloadSummary.textContent = run.directory
           ? `已儲存 ${run.started} / ${selectedMedia.length}，失敗 ${run.unavailable}。`
@@ -1394,12 +1450,17 @@ async function downloadSelectedMedia(group, retryIndices = null) {
         }
       } catch (error) {
         if (run.stopped) {
+          if (!completed) setDownloadState(run, indices[index], 'interrupted');
           break;
         }
         run.unavailable += 1;
         updateQuickActions();
         const expired = error.code === 'token_expired' || error.code === 'token_not_found';
-        failures.push({ index: indices[index], filename: media.filename, expired });
+        const reason = expired ? 'expired'
+          : run.directory ? run.failureReason
+            : error.code || error.name === 'TypeError' ? 'transfer' : 'unknown';
+        setDownloadState(run, indices[index], 'failed', reason);
+        failures.push({ index: indices[index], filename: media.filename, expired, reason });
         if (expired) markItemExpired(group, indices[index]);
         needsRecovery ||= expired;
         if (run.fatal) {
@@ -1432,6 +1493,10 @@ async function downloadSelectedMedia(group, retryIndices = null) {
         if (run.mode === 'native' || run.directory) {
           renderDownloadFailures(group, failures);
         }
+        // 依本組逐項結果決定重選入口；取消挑選時結果未變，入口維持原狀。
+        const unprocessed = unprocessedIndices(group).length;
+        group.reselectButton.hidden = unprocessed === 0;
+        group.reselectButton.textContent = `選取未處理項目（${unprocessed}）`;
         group.stopDownloadButton.hidden = true;
         group.downloadProgress.hidden = true;
         group.downloadDetail.textContent = '';
@@ -1448,12 +1513,35 @@ function renderDownloadFailures(group, failures) {
   group.failureList.replaceChildren(...failures.map(item => {
     const row = document.createElement('li');
     row.textContent = `項目 ${String(item.index + 1).padStart(2, '0')} · ${item.filename}：${
-      item.expired ? '下載參照已過期，請重新分析此組。' : '無法完成，可重試。'}`;
+      item.expired ? '下載參照已過期，請重新分析此組。' : `${DOWNLOAD_FAILURE_TEXT[item.reason]}，可重試。`}`;
     return row;
   }));
   const retryable = failures.filter(item => !item.expired).length;
   group.retryFailuresButton.hidden = retryable === 0;
   group.retryFailuresButton.textContent = `重試失敗項目（${retryable}）`;
+}
+
+/**
+ * 記錄並顯示單一來源索引最近一次選取下載結果。只接受仍是本組目前批次的回呼，
+ * 停止中的批次仍可結算，被替換、清空或離頁後的遲到回呼一律忽略，不能寫回新結果。
+ */
+function setDownloadState(run, index, state, reason = null) {
+  const group = run.group;
+  if (group.downloadRun !== run || !group.root.isConnected) return;
+  group.downloadStates.set(index, { state, reason });
+  const node = group.root.querySelectorAll('.media-card .download-state')[index];
+  node.hidden = false;
+  node.dataset.state = state;
+  node.textContent = state === 'failed'
+    ? `選取下載失敗：${DOWNLOAD_FAILURE_TEXT[reason]}`
+    : DOWNLOAD_STATE_TEXT[state];
+}
+
+/** 依來源順序列出本組最近結果為已中斷或未開始的索引，不含確定失敗與過期項目。 */
+function unprocessedIndices(group) {
+  return [...group.downloadStates]
+    .flatMap(([index, item]) => (item.state === 'interrupted' || item.state === 'pending' ? [index] : []))
+    .sort((left, right) => left - right);
 }
 
 /** 只在下載或檢視明確回報參照過期時標示該項，不推論其他項目；同時提供群組復原入口。 */
@@ -1547,6 +1635,8 @@ function renderResults(payload, isSingleResult = false, existingGroup = null, be
   }
   group.payload = payload;
   group.selectedIndices = new Set();
+  // 逐項選取下載結果只屬於這一版結果；原地替換即整份捨棄。
+  group.downloadStates = new Map();
   root.className = 'result-group';
   root.replaceChildren();
   const heading = document.createElement('div');
