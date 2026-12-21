@@ -1117,6 +1117,23 @@ body:has(#media-viewer[open]) .quick-actions {
   font-size: 0.84rem;
 }
 
+.expiry-note {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.expiry-note[hidden] {
+  display: none;
+}
+
+.expiry-note[data-state="soon"],
+.expiry-note[data-state="expired"] {
+  border-left: 1px solid var(--danger);
+  padding-left: 9px;
+  color: var(--danger);
+}
+
 .download-state {
   margin: 0;
   border-left: 1px solid var(--line);

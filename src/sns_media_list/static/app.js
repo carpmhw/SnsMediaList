@@ -67,6 +67,10 @@ const groupsByRoot = new WeakMap();
 let resultsInView = false;
 let pendingMultiline = [];
 let downloadDetailSequence = 0;
+// 分析回應的本機預估截止時間；以 payload 物件為鍵，不寫入伺服器資料本身。
+const payloadDeadlines = new WeakMap();
+// 全頁唯一的期限更新排程；沒有任何需要更新的群組時清除。
+let expiryTimer = null;
 const viewer = createMediaViewer({
   /** 使用同一群組選取集合更新所有卡片與摘要。 */
   onSelection(group, index, checked) {
@@ -268,7 +272,7 @@ function setFieldError(field, errorElement, message) {
   errorElement.hidden = !message;
 }
 
-/** 依目前 extraction 與 batch 狀態，統一鎖定或恢復可啟動分析的控制項。 */
+/** 依目前 extraction 與 batch 狀態，統一鎖定或恢復可啟動分析的控制項；提前重新分析另受本組下載鎖定。 */
 function updateExtractionControls() {
   const locked = activeExtraction !== null || activeBatchRun !== null;
   button.disabled = locked;
@@ -276,7 +280,9 @@ function updateExtractionControls() {
   retryFailedButton.disabled = locked;
   for (const recoveryButton of document.querySelectorAll(
     '.group-recovery .re-analyze, #queue-items [data-action="retry"]')) {
-    recoveryButton.disabled = locked;
+    // 提前重新分析另受本組下載鎖定；其餘入口只看分析狀態。
+    const group = recoveryButton.dataset.proactive && groupsByRoot.get(recoveryButton.closest('.result-group'));
+    recoveryButton.disabled = locked || Boolean(group?.downloadRun);
   }
 }
 
@@ -464,6 +470,42 @@ function stopPendingBatchItems(run) {
   renderBatchQueue(run);
 }
 
+/**
+ * 依各組本機截止時間重算期限提示並安排單一共用排程。每次都由截止時間重新計算，
+ * 不逐秒遞減以免累積誤差；只在群組由先前狀態跨入最後一分鐘或歸零時，於群組狀態區公告一次，
+ * 首次顯示不公告。只更新文字，不發請求、不停用下載，也不自動重新分析。
+ */
+function refreshExpiryNotes() {
+  window.clearTimeout(expiryTimer);
+  expiryTimer = null;
+  const now = Date.now();
+  let nextDelay = Infinity;
+  for (const root of resultGroups.children) {
+    const group = groupsByRoot.get(root);
+    if (group?.expiresAt == null) continue;
+    const remaining = group.expiresAt - now;
+    const state = remaining <= 0 ? 'expired' : remaining <= 60000 ? 'soon' : 'normal';
+    group.expiryNote.hidden = false;
+    group.expiryNote.dataset.state = state;
+    group.expiryNote.textContent = state === 'expired'
+      ? '連結可能已失效；若下載失敗，請重新分析此組。'
+      : state === 'soon'
+        ? '連結預估 1 分鐘內到期，可重新分析此組取得新連結。'
+        // 半分鐘取整時邊界取較小值，讓切換點恰好落在排程觸發的時刻。
+        : `連結預估約剩 ${Math.max(1, Math.ceil((remaining - 30000) / 60000))} 分鐘。`;
+    if (group.expiryState !== null && group.expiryState !== state && state !== 'normal') {
+      setGroupStatus(group, state === 'soon' ? '此組連結預估 1 分鐘內到期。' : '此組連結可能已失效。');
+    }
+    group.expiryState = state;
+    // 進入提醒或歸零時提供提前重新分析；已有過期回報的入口則沿用，不覆蓋。
+    if (state !== 'normal' && group.recovery.childElementCount === 0) offerGroupRecovery(group, true);
+    // 分鐘數四捨五入的切換點與 60 秒門檻都落在 60 秒加 30 秒倍數上，歸零前則直接等到截止。
+    if (state === 'normal') nextDelay = Math.min(nextDelay, (remaining - 60000) % 30000 || 30000);
+    else if (state === 'soon') nextDelay = Math.min(nextDelay, remaining);
+  }
+  if (nextDelay !== Infinity) expiryTimer = window.setTimeout(refreshExpiryNotes, nextDelay);
+}
+
 /** 在全頁同時只允許一個未完成的 extraction request，並保證完成後釋放控制項。 */
 async function requestExtraction(url) {
   if (activeExtraction) {
@@ -481,7 +523,14 @@ async function requestExtraction(url) {
     if (!response.ok) {
       throw await readApiError(response);
     }
-    return await response.json();
+    // 收到標頭當下記下本機截止時間；只接受無前導零的 0–3600 十進位整數，其餘一律不顯示估計。
+    const receivedAt = Date.now();
+    const ttl = response.headers.get('x-sns-media-ttl-seconds');
+    const payload = await response.json();
+    if (ttl !== null && /^(0|[1-9][0-9]{0,3})$/.test(ttl) && Number(ttl) <= 3600) {
+      payloadDeadlines.set(payload, receivedAt + Number(ttl) * 1000);
+    }
+    return payload;
   } finally {
     if (activeExtraction === request) {
       activeExtraction = null;
@@ -631,6 +680,8 @@ function clearResults() {
   cancelPreviewLoading();
   results.hidden = true;
   resultGroups.replaceChildren();
+  // 最後一組移除後停止期限排程。
+  refreshExpiryNotes();
   activeResultGroupIndex = 0;
   updateResultGroupNavigation();
 }
@@ -1171,7 +1222,7 @@ function setGroupError(group, message) {
   group.error.hidden = false;
 }
 
-/** 以群組本地的媒體索引集合更新選取控制項狀態，並讓固定操作列跟著反映同一份選取。 */
+/** 以群組本地的媒體索引集合更新選取控制項狀態，並讓固定操作列跟著反映同一份選取；下載開始與結束時一併更新提前重新分析的鎖定。 */
 function updateSelectionUi(group) {
   viewer.sync(group);
   const selected = group.selectedIndices.size;
@@ -1179,6 +1230,8 @@ function updateSelectionUi(group) {
   group.downloadSelectedButton.disabled = selected === 0 || Boolean(group.downloadRun);
   group.retryFailuresButton.disabled = Boolean(group.downloadRun);
   group.reselectButton.disabled = Boolean(group.downloadRun);
+  const proactive = group.recovery?.querySelector('.re-analyze[data-proactive]');
+  if (proactive) proactive.disabled = Boolean(group.downloadRun) || activeExtraction !== null || activeBatchRun !== null;
   for (const checkbox of group.root.querySelectorAll('.media-selection')) {
     checkbox.checked = group.selectedIndices.has(Number(checkbox.dataset.mediaIndex));
   }
@@ -1559,18 +1612,39 @@ function markItemExpired(group, index) {
   offerGroupRecovery(group);
 }
 
-/** 依結果群組編號命名安全 token 復原操作，不更動復原流程。 */
-function offerGroupRecovery(group) {
+/**
+ * 依結果群組編號提供重新分析入口。過期回報沿用原訊息且不需確認；
+ * proactive 為期限提示提供的提前入口，訊息由期限提示負責，本組下載中停用，
+ * 有選取時先說明成功會清除選取並要求確認，取消則不送請求。
+ */
+function offerGroupRecovery(group, proactive = false) {
   group.recovery.replaceChildren();
-  const message = document.createElement('p');
-  message.textContent = '部分下載參照已不可用。';
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 're-analyze';
   button.textContent = '重新分析此項';
   const groupNumber = Array.from(resultGroups.children).indexOf(group.root) + 1;
   button.setAttribute('aria-label', `重新分析此項，第 ${groupNumber} 組`);
-  button.addEventListener('click', () => reAnalyzeGroup(group, button));
+  if (proactive) button.dataset.proactive = 'true';
+  button.disabled = activeExtraction !== null || activeBatchRun !== null
+    || (proactive && Boolean(group.downloadRun));
+  button.addEventListener('click', () => {
+    if (proactive) {
+      if (group.downloadRun) return;
+      const selected = group.selectedIndices.size;
+      if (selected > 0 && !window.confirm(
+        `重新分析成功後會換成新連結，並清除此組目前的 ${selected} 個選取項目；取消或失敗則保留目前結果。確定要重新分析嗎？`)) {
+        return;
+      }
+    }
+    reAnalyzeGroup(group, button);
+  });
+  if (proactive) {
+    group.recovery.append(button);
+    return;
+  }
+  const message = document.createElement('p');
+  message.textContent = '部分下載參照已不可用。';
   group.recovery.append(message, button);
 }
 
@@ -1673,6 +1747,13 @@ function renderResults(payload, isSingleResult = false, existingGroup = null, be
   resultsSummary.className = 'results-summary';
   const imageCount = payload.media.filter(media => media.media_type === 'image').length;
   resultsSummary.textContent = `${payload.media.length} 個媒體項目已準備就緒：圖片 ${imageCount}、影片 ${payload.media.length - imageCount}`;
+  // 期限提示是一般文字，不設 live region；門檻公告交給群組狀態區。缺少有效標頭時保持隱藏。
+  const expiryNote = document.createElement('p');
+  expiryNote.className = 'expiry-note';
+  expiryNote.hidden = true;
+  group.expiryNote = expiryNote;
+  group.expiresAt = payloadDeadlines.get(payload) ?? null;
+  group.expiryState = null;
   const unavailableWarning = document.createElement('p');
   unavailableWarning.className = 'warning';
   unavailableWarning.setAttribute('role', 'status');
@@ -1704,7 +1785,7 @@ function renderResults(payload, isSingleResult = false, existingGroup = null, be
   group.status = groupStatus;
   group.error = groupError;
   mediaGrid.replaceChildren(...payload.media.map((media, index) => renderMediaCard(group, media, index, groupNumber)));
-  root.append(heading, resultsSummary, toolbar, recovery, groupStatus, groupError, unavailableWarning, mediaGrid);
+  root.append(heading, resultsSummary, expiryNote, toolbar, recovery, groupStatus, groupError, unavailableWarning, mediaGrid);
 
   if (payload.unavailable_media_count > 0) {
     unavailableWarning.textContent = `${payload.unavailable_media_count} 個媒體項目無法轉換為可直接下載的檔案。`;
@@ -1726,6 +1807,7 @@ function renderResults(payload, isSingleResult = false, existingGroup = null, be
   results.hidden = false;
   updateResultGroupNavigation();
   updateSelectionUi(group);
+  refreshExpiryNotes();
   pumpPreviewQueue();
   return group;
 }
@@ -1980,6 +2062,13 @@ new IntersectionObserver(([entry]) => {
 new ResizeObserver(() => {
   document.documentElement.style.setProperty('--quick-actions-height', `${quickActions.offsetHeight}px`);
 }).observe(quickActions);
+
+/** 分頁回到前景或自快取恢復時，依截止時間重算期限提示；背景期間的計時器可能被節流。 */
+function refreshExpiryOnResume() {
+  if (document.visibilityState === 'visible') refreshExpiryNotes();
+}
+document.addEventListener('visibilitychange', refreshExpiryOnResume);
+window.addEventListener('pageshow', refreshExpiryOnResume);
 
 /** 頁面離開時取消受控下載，不保證背景或跨重載持續執行。 */
 window.addEventListener('pagehide', () => {

@@ -513,3 +513,22 @@ def test_operations_guide_keeps_batch_ui_within_existing_limits() -> None:
         "不代表瀏覽器或 OS 已完成檔案保存",
     ):
         assert required_text in guide
+
+
+def test_operations_documents_media_ttl_header_estimate_and_proxy() -> None:
+    """操作指南說明剩餘秒數標頭的單位、估算限制與代理相容性。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("### 擷取與短效 token")[2].partition("\n### ")[0]
+    for text in (
+        "X-SNS-Media-TTL-Seconds",
+        "整秒",
+        "向下取整",
+        "0–3600",
+        "預估",
+        "重啟",
+        "CDN",
+        "移除",
+        "不刷新",
+        "MCP",
+    ):
+        assert text in section, text

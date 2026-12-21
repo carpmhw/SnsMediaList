@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import logging
+import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from time import monotonic, perf_counter
 from typing import Any, Literal
@@ -36,6 +37,8 @@ from ..url_validation import platform_for_url
 
 logger = logging.getLogger("sns_media_list")
 
+# 分析成功時提供本組參照估計剩餘整秒；只出現在 REST 成功回應。
+MEDIA_TTL_HEADER = "X-SNS-Media-TTL-Seconds"
 _STREAM_CLEANUP_TIMEOUT_SECONDS = 1.0
 _DEFAULT_STREAM_SEND_TIMEOUT_SECONDS = 30.0
 
@@ -337,8 +340,14 @@ def build_router(
     router = APIRouter(prefix="/api")
 
     @router.post("/extractions")
-    async def create_extraction(request: Request, payload: ExtractionRequest) -> ExtractionResponse:
-        """擷取一個已驗證媒體目標，並回傳正規化媒體清單。"""
+    async def create_extraction(
+        request: Request, payload: ExtractionRequest, response: Response
+    ) -> ExtractionResponse:
+        """擷取一個已驗證媒體目標並回傳正規化媒體清單。
+
+        成功時以同一 token store 時鐘換算最早期限的剩餘整秒（向下取整、不小於零），
+        放在標頭而非 JSON，維持公開模型與 MCP 不變；結果沒有期限時省略標頭。
+        """
         started = perf_counter()
         try:
             result = await extraction_coordinator.execute(
@@ -367,6 +376,9 @@ def build_router(
             duration_ms=(perf_counter() - started) * 1000,
             item_count=len(result.media),
         )
+        if result.media_expires_at is not None:
+            remaining = result.media_expires_at - service.token_store.clock()
+            response.headers[MEDIA_TTL_HEADER] = str(max(0, math.floor(remaining)))
         return result
 
     @router.get("/media/{token}/download")

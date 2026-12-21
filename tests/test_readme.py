@@ -123,6 +123,9 @@ def test_readme_documents_bounded_client_side_batch_workflow() -> None:
         "已中斷加未開始",
         "不會自動刪除",
         "選取未處理項目",
+        "連結預估約剩",
+        "最後 60 秒",
+        "不會自動重新分析",
     ):
         assert required_text in readme
 

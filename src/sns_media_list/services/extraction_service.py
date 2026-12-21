@@ -105,7 +105,7 @@ class ExtractionService:
                     download_url=f"/api/media/{download_record.token}/download",
                 )
             )
-        return ExtractionResponse(
+        result = ExtractionResponse(
             platform=cast(Platform, normalized.platform),
             post_url=HttpUrl(normalized.post_url),
             author=normalized.author,
@@ -113,3 +113,6 @@ class ExtractionService:
             unavailable_media_count=normalized.unavailable_media_count,
             media=media,
         )
+        # 只記單調時間供 REST 換算剩餘秒數；不改 token 壽命、用途或公開欄位。
+        result._media_expires_at = min(record.expires_at for record in records)
+        return result
