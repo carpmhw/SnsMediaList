@@ -208,8 +208,8 @@ MCP 預設關閉（`/mcp` 回 404）。啟用後在同一連接埠以 Streamable
 ```bash
 docker compose -f docker-compose.yaml -f docker-compose.mcp.yaml config --quiet
 docker compose -f docker-compose.yaml -f docker-compose.mcp.yaml up -d --build
-uv run python scripts/mcp_smoke.py http://127.0.0.1:8000/mcp
-uv run python scripts/mcp_smoke.py http://127.0.0.1:8000/mcp --mode legacy
+uv run --locked --extra dev python scripts/mcp_smoke.py http://127.0.0.1:8000/mcp
+uv run --locked --extra dev python scripts/mcp_smoke.py http://127.0.0.1:8000/mcp --mode legacy
 ```
 
 基本 Compose 固定 `SNS_MEDIA_MCP_ENABLED=false`，須加 overlay，單改 `.env` 無效。本機 Uvicorn 可設 `SNS_MEDIA_MCP_ENABLED=true`，保留 `--workers 1 --no-access-log`。
@@ -276,28 +276,7 @@ services:
 {"url":"https://x.com/example/status/123/"}
 ```
 
-成功結果同時提供文字 JSON 與 structured content。以下為未設定 public origin 的合成範例，token 僅供示意：
-
-```json
-{
-  "platform": "x",
-  "post_url": "https://x.com/example/status/123/",
-  "author": "example",
-  "description": null,
-  "unavailable_media_count": 0,
-  "media": [
-    {
-      "media_type": "image",
-      "filename": "x-example-123-01.jpg",
-      "width": 1200,
-      "height": 800,
-      "duration": null,
-      "preview_url": "/placeholder.svg",
-      "download_url": "/api/media/example-download-token/download"
-    }
-  ]
-}
-```
+成功結果同時提供文字 JSON 與 structured content，完整範例見 [Client 端解讀結果](#client-端解讀結果)。
 
 `media_type` 為 `image` 或 `video`，X 動畫 GIF 以 `video` 表示；缺少的作者、描述、尺寸或時長可為 null。媒體維持來源順序、最多 20 項，精確 Story 只輸出一個主要媒體。
 
@@ -305,7 +284,7 @@ services:
 
 ### Client 端解讀結果
 
-工具只回傳逐項資料，沒有摘要或到期欄位；數量由 Client 自行計算。以下為合成結果：一張圖片、一個以影片表示的 X 動畫，另有一個不可用項目。
+工具只回傳逐項資料，沒有摘要或到期欄位；數量由 Client 自行計算。以下為未設定 public origin 的合成結果，token 僅供示意：一張圖片、一個以影片表示的 X 動畫，另有一個不可用項目。
 
 ```json
 {
@@ -483,7 +462,7 @@ environment:
 1. 在 app 主機的 Nginx `http` 區塊內載入 [`deploy/nginx/sns-media-list-public-media.conf`](deploy/nginx/sns-media-list-public-media.conf)。範例使用 `127.0.0.1:8081`，代理到 `127.0.0.1:8000`；若 `SNS_MEDIA_HOST_PORT` 有覆寫，請同步調整 upstream。先檢查範例，再以 `nginx -t` 驗證實際載入的配置後 reload。
 
    ```bash
-   uv run python scripts/check_nginx_config.py deploy/nginx/sns-media-list-public-media.conf
+   uv run --locked --extra dev python scripts/check_nginx_config.py deploy/nginx/sns-media-list-public-media.conf
    ```
 
 2. 在同一主機執行 `cloudflared`，於 Cloudflare Zero Trust 的 Named Tunnel 新增公開 hostname `media.example.com`，Service URL 設為 `http://127.0.0.1:8081`。`127.0.0.1` 必須與 Nginx 位於同一網路命名空間；只將這個 hostname 指向專用 listener，避免指到 app port 或原私有 Nginx 入口。
@@ -581,7 +560,14 @@ batch UI 不會改變 `SNS_MEDIA_MAX_EXTRACTIONS`；最多五個 URL 由瀏覽�
 | 同名 | 檔案或目錄同名時加數字後綴，如 `media (1).jpg`，不覆寫；無法保證其他程式同時寫入時仍能保留名稱。 |
 | 失敗 | token、HTTP 或傳輸失敗會繼續下一項；寫入、close、清理或目錄權限失敗則停止整批。前端不自動重試或續傳；可手動「重試失敗項目」，過期須先重新分析。 |
 | 取消 | 取消選擇或拒絕權限不改走原生下載。停止、清空或替換結果不撤回已完成或已交給瀏覽器的檔案；未完成時可能留下空白檔案。 |
-| 逐項結果 | 卡片標示本組各項最近一次結果：未開始、進行中、已儲存、已中斷或失敗原因；原生模式只標「已交給瀏覽器」。失敗原因只分參照過期、傳輸錯誤、權限不足與寫入失敗，無法判斷時顯示通用訊息，不顯示路徑或底層錯誤。停止時等已開始的 close 結算，成功即算已儲存；未處理數等於已中斷加未開始。已中斷項目可能留下空白檔案，前端不自動刪除。「選取未處理項目」只改本組勾選，須手動啟動新批次並重新選資料夾。單檔下載或檢視確認失效的項目會從重選候選排除並更新數量，原批次摘要不改寫；預估到期或預覽失敗不影響候選，重新分析成功後清除失效標記。 |
+
+**逐項結果：** 卡片標示本組各項最近一次結果。
+
+- **狀態：** 未開始、進行中、已儲存、已中斷或失敗原因；原生模式只標「已交給瀏覽器」。
+- **失敗原因：** 只分參照過期、傳輸錯誤、權限不足與寫入失敗，無法判斷時顯示通用訊息，不顯示路徑或底層錯誤。
+- **停止：** 等已開始的 close 結算，成功即算已儲存；未處理數等於已中斷加未開始。已中斷項目可能留下空白檔案，前端不自動刪除。
+- **重選：** 「選取未處理項目」只改本組勾選，須手動啟動新批次並重新選資料夾。
+- **失效項目：** 單檔下載或檢視確認失效的項目會從重選候選排除並更新數量，原批次摘要不改寫；預估到期或預覽失敗不影響候選，重新分析成功後清除失效標記。
 
 **手機驗收：** 在 Edge、Firefox 分別記錄系統、版本及安全環境。使用合成或授權內容，不記錄真實網址、憑證或本機路徑。
 
@@ -591,17 +577,25 @@ batch UI 不會改變 `SNS_MEDIA_MAX_EXTRACTIONS`；最多五個 URL 由瀏覽�
 
 ## 原始媒體檢視政策
 
-`GET /api/media/{token}/view` 與 token-only HEAD 沿用有效 download token，不核發新 token、不刷新 TTL、不改 REST／MCP extraction schema；preview token 不得取得原始媒體。HEAD 204 只表示授權當下有效，完全不連外，不能證明來源可顯示或影片可播放。未知／用途錯配為 404，仍在記憶體中的過期 token 為 410；服務重啟後原 token 不存在。
+`GET`／`HEAD /api/media/{token}/view` 供檢視器讀取原始媒體，與附件下載、卡片預覽是不同契約。
 
-原始檢視與 attachment 下載、卡片 preview 是不同契約。檢視只允許 JPEG、PNG、GIF、WebP、MP4、WebM；MIME 必須符合 token 的媒體類型，且來源開頭最多 512 bytes 必須有相符 signature。容器 signature 不保證瀏覽器可解碼其中 codec；未支援檢視的媒體仍可使用原有 attachment 下載，不轉碼、不啟動 FFmpeg。
+- **授權：** 沿用有效的 download token，不核發新 token、不刷新 TTL，也不改 REST／MCP 結果；preview token 不能取得原始媒體。未知或用途錯配回 404，仍在記憶體中的過期 token 回 410。
+- **HEAD：** 204 只表示授權當下有效。它完全不連外，不能證明來源可顯示或影片可播放。
+- **格式：** 只允許 JPEG、PNG、GIF、WebP、MP4、WebM。MIME 須符合 token 的媒體類型，來源開頭最多 512 bytes 須有相符 signature。signature 相符不保證瀏覽器能解碼其中 codec；不支援檢視的媒體仍可下載，不轉碼、不啟動 FFmpeg。
+- **回應標頭：** 使用安全的 inline 檔名、nosniff、no-store、no-referrer 與禁止主動內容的 CSP；不轉送來源 Cookie、Location 或 ETag。
 
-只有影片檢視接受單一 `Range: bytes=start-end`、`bytes=start-` 或 `bytes=-suffix`；header 上限為 128 ASCII bytes。重複 header、多段、反向、零 suffix、未知單位與圖片 Range 以 `416 view_range_not_satisfiable` 拒絕。僅已驗證來源總長度時才產生 `Content-Range: bytes */N`，不以猜測填入長度。
+**影片 Range：** 只有影片檢視接受 Range，`/download` 與 `/preview` 不開放 caller Range。
 
-合法片段必須取得相符的 `206` 與已知、受大小上限約束的 total；來源忽略 Range 回 `200`、錯位或長度衝突會以 `502 upstream_media_invalid` 安全失敗，不讀完整來源後切片。Inline 回應使用安全檔名、nosniff、no-store、no-referrer 與禁止主動內容的 CSP，不轉送來源 Cookie、Location 或 ETag。既有 `/download`、`/preview` 不開放 caller Range，attachment 的單次截斷續傳條件不變。
+- 接受單一 `bytes=start-end`、`bytes=start-` 或 `bytes=-suffix`，header 上限 128 ASCII bytes。
+- 重複 header、多段、反向、零 suffix、未知單位與圖片 Range 回 `416 view_range_not_satisfiable`。只有已驗證來源總長度時才附 `Content-Range: bytes */N`，不猜測長度。
+- 來源須回相符的 `206` 與受大小上限約束的已知 total。忽略 Range 而回 `200`，或位置、長度衝突時，回 `502 upstream_media_invalid`，不讀完整來源後切片。
 
-非零或不足檔頭的片段可能額外取得一次同來源開頭，最多讀 512 bytes 後關閉。Probe 與實際片段共用一個媒體 lease、累計 `max_download_bytes` 與完整 `media_response_timeout_seconds`，不重試、不續傳、不保存完整檔案。每次檢視 GET／seek 都重新計入原有媒體 window 與全域／client 併發上限，可能與下載競爭而回 429；不因此提高設定。
+**資源與清理：**
 
-`/view` 使用完整 response deadline，attachment 仍只使用 connect／read idle timeout 與大小上限。關閉或切換時應取消受控載入；伺服器觀察 disconnect 後清理來源並釋放 slot，不能宣稱瀏覽器在同一瞬間已停止所有網路 bytes。`/view` token path 必須遮蔽，維持 Uvicorn `--no-access-log` 與 Nginx `/api/media/` 的 access log／buffering 保護；檢視成功不記為 attachment 已下載或已保存。
+- 非零起點或不足檔頭的片段，可能額外讀取一次同來源開頭，最多 512 bytes。檔頭探測與片段共用一個媒體 lease、累計 `SNS_MEDIA_MAX_DOWNLOAD_BYTES` 與[完整回應期限](#批次下載與-timeout)；不重試、不續傳、不保存完整檔案。
+- 每次檢視 GET 或 seek 都計入媒體限流窗口與併發上限，可能與下載競爭而回 429；不因此提高設定。
+- 關閉或切換時應取消受控載入。伺服器觀察到 disconnect 後才清理來源並釋放 slot，不能宣稱瀏覽器同時停止所有網路 bytes。
+- `/view` 的 token path 同樣須遮蔽：維持 Uvicorn `--no-access-log` 與 Nginx `/api/media/` 的 access log／buffering 設定。檢視成功不記為附件已下載或已保存。
 
 ## 預覽與縮圖
 
@@ -661,7 +655,7 @@ docker compose logs --no-log-prefix --since 10m app
 | `extraction_timeout` | 504 | extractor 超過期限；查 network／CONNECT proxy，不直接提高 timeout。 |
 | `extraction_failed` | 502 | 無法細分的失敗，包含僅有 5xx 或 configured Story 僅有 HTTP 401/403；不能據此判定 Cookie 或 Story 狀態。 |
 
-**先區分帳號解析與 Story 查詢。** DataJob `NotFoundError` 或等價 stderr 出現 `Requested user could not be found` 時，即使同來源有 404，仍回 `extraction_failed`／502、`extractor_process_unclassified`。Story 或對象不明的 NotFound／404 仍按 `story_unavailable` 處理，429 優先。單看 `extractor_error_type=not_found` 不能證明 Story 失效，請查[帳號解析流程](#story-graphql-靜態資源與-connect-proxy)。
+**先區分帳號解析與 Story 查詢。** DataJob `NotFoundError` 或等價 stderr 出現 `Requested user could not be found` 時，即使同來源有 404，仍回 `extraction_failed`／502、`extractor_process_unclassified`。Story 或對象不明的 NotFound／404 仍按 `story_unavailable` 處理，429 優先。單看 `extractor_error_type=not_found` 不能證明 Story 失效，請查[帳號解析流程](#instagram-graphql-靜態資源與-connect-proxy)。
 
 ### Failure stage
 
@@ -674,7 +668,7 @@ Stage 不改變公開錯誤；未提供時省略，無效值正規化為 `unknow
 | `extractor_output_limit` | stdout 超限；查 DataJob 大小，不放寬限制。 |
 | `extractor_io` | Pipe／communicate I/O failure；查程序資源與 cleanup。 |
 | `extractor_process_unclassified` | Stderr 或 DataJob error 無法細分；可包含零退出的 `HttpError`，依[相容性流程](#instagram-extractor-相容性排查)排查。 |
-| `extractor_invalid_output` | UTF-8／JSON／schema 無效，含零 bytes／純空白；執行 `uv run python scripts/verify_gallery_contract.py`。 |
+| `extractor_invalid_output` | UTF-8／JSON／schema 無效，含零 bytes／純空白；執行 `uv run --locked --extra dev python scripts/verify_gallery_contract.py`。 |
 | `extractor_empty_output` | 成功退出且為 literal `[]`；Story 回傳 `story_unavailable`，其他目標回傳 `extraction_failed`。 |
 | `extractor_no_media` | 只有 directory／queue events；與 normalizer 過濾後、不帶 stage 的 `no_media` 不同。 |
 | `extractor_platform_error` | 已命中驗證、可見性或限流分類；依上表處理。 |
@@ -704,6 +698,8 @@ Stage 不改變公開錯誤；未提供時省略，無效值正規化為 `unknow
 ### 離線擷取失敗摘要
 
 `scripts/summarize_extraction_failures.py` 從標準輸入讀取既有的無前綴 JSON 日誌，只統計 `extraction_failed` 事件，依 `platform`、`reason_code` 與 `failure_stage` 的固定白名單計數，並列出對應本指南段落的排查方向。它不連外、不寫檔，也不輸出任何輸入原文、request ID 或自由文字；白名單外的值一律歸入「（未知）」，缺漏或 null 為「（未提供）」。「未知或缺漏值」的階段合計另含服務已正規化的 `unknown`；明細仍分列 `unknown`、「（未知）」與「（未提供）」，每筆只計一次，`unknown` 也保留固定排查方向。格式錯誤的行只計入略過數；單行內容（不含換行）超過 16384 bytes 即整行略過，其後看似合法的尾段也不計。工具逐行讀取、分類後即丟棄，不保留原始行，只累加固定分類計數，因此記憶體用量不隨輸入筆數增加，可直接串接長時間範圍的日誌。
+
+**只涵蓋網頁與 REST。** MCP 失敗記為 `mcp_extraction_failed`，只會計入「其他事件」；請依[結果、錯誤與排錯](#結果錯誤與排錯)另查日誌。
 
 ```bash
 docker compose logs --no-log-prefix --since 1h app \
@@ -758,7 +754,7 @@ printf '%s\n' \
    docker logs --since 10m '<container>'
    ```
 
-2. **驗證 contract。** 執行 `uv run python scripts/verify_gallery_contract.py`，核對已安裝套件、`--resolve-json`、離線 DataJob 格式及 adapter；不使用真實 Cookie 作 fixture。
+2. **驗證 contract。** 執行 `uv run --locked --extra dev python scripts/verify_gallery_contract.py`，核對已安裝套件、`--resolve-json`、離線 DataJob 格式及 adapter；不使用真實 Cookie 作 fixture。
 3. **核對影片來源。** 目前 pinned `gallery-dl` 對單則與清單 Story 採預設模式，不強制 `extractor.instagram.videos=merged`；Instagram Post／Reel 繼續使用 merged。已驗證的 Story 出現 `ytdl:` pseudo URL 時，只取同一 URL media record 的 top-level 非空 `video_url` 作候選。
 4. **維持來源安全邊界。** `video_url` 搬移只是候選轉換，不是安全授權：既有 HTTPS URL 形狀檢查與 downstream host／port／DNS A／AAAA／IP／redirect／MIME／byte-limit 政策都必須通過。missing／unsafe source fail closed；不 unwrap `ytdl:`、不向其他 record／directory／queue／nested metadata 借 URL，也不新增 generic downloader 或 retry。
 5. **查官方 release notes。** 比對觀察到的行為與候選版本修正，再決定是否升級，不以版本更新本身宣稱修復。
@@ -767,11 +763,14 @@ printf '%s\n' \
 
 此相容性處理不表示所有 `KeyError: 'width'` 或 HTTP 403 都由相同原因造成；configured Story 模糊 403 仍依既有一般錯誤契約處理。
 
-### Story GraphQL 靜態資源與 CONNECT proxy
+<a id="story-graphql-靜態資源與-connect-proxy"></a>
+### Instagram GraphQL 靜態資源與 CONNECT proxy
 
-帳號解析從個人頁讀取 `profile_id`，再查詢 `PolarisProfilePageContentQuery`。這是同一受限子程序內的操作，不是第二次擷取；共用總期限、唯讀 Cookie 與 CONNECT proxy，不重試。`user-strategy` 已由上游移除。
+**適用範圍：** Story 的帳號與內容查詢，以及擷取器已登入（配置 Cookie）時的貼文與 Reel。匿名貼文與 Reel 使用另一個端點，不需要下述靜態資源。
 
-尋找 GraphQL `doc_id` 時，擷取器可從 `static.cdninstagram.com` 讀取 JavaScript。只允許此精確主機，仍須驗證 HTTPS CONNECT、443、DNS A／AAAA 公開 IP 並固定連線目的地。若頁面回 200、靜態資源卻出現 `ProxyError`／CONNECT 403，先查執行中映像的白名單；本機代理也可能回 403。白名單更新須建置並替換映像，重啟舊映像無效。
+Story 帳號解析從個人頁讀取 `profile_id`，再查詢 `PolarisProfilePageContentQuery`。這是同一受限子程序內的操作，不是第二次擷取；共用總期限、唯讀 Cookie 與 CONNECT proxy，不重試。`user-strategy` 已由上游移除。
+
+尋找 GraphQL `doc_id` 時，擷取器會從 `static.cdninstagram.com` 讀取 JavaScript。只允許此精確主機，仍須驗證 HTTPS CONNECT、443、DNS A／AAAA 公開 IP 並固定連線目的地。若頁面回 200、靜態資源卻出現 `ProxyError`／CONNECT 403，先查執行中映像的白名單；本機代理也可能回 403。白名單更新須建置並替換映像，重啟舊映像無效。
 
 Cookie 檔案存在、同步、格式／權限檢查通過、瀏覽器可見或一般貼文成功，都不能證明 Story session 有效。驗收分列：
 
@@ -854,26 +853,26 @@ uv run --locked --extra dev python -m scripts.compare_gallery_versions \
 - [ ] 以唯一 tag 建置候選映像，記錄 image ID；在該映像核對 `gallery-dl --version`、`/healthz` 與執行限制。
 - [ ] 對同一 image ID 執行 `uv run --locked --extra dev python scripts/security_gate.py --image '<candidate-image>'`，退出碼須為 `0`。
 - [ ] 視需要由擁有者以自有內容執行[人工 smoke 驗證](#人工-smoke-驗證)。
-- [ ] 記錄回退點：先前的 pin、`uv.lock`、授權檔與已驗證映像的 image ID／digest。回退時四者一併還原，並依上節步驟 4 重新啟動。
+- [ ] 記錄回退點：先前的 pin、`uv.lock`、授權檔與已驗證映像的 image ID／digest。回退時四者一併還原，並依[升級與 rollback](#升級與-rollback)步驟 4 重新啟動。
 
 ### Alpine runtime 修補與版本核對
 
-Dockerfile 固定 Python 基底映像 digest、Alpine 3.24、FFmpeg `8.1.3-r0`、PCRE2 及以下 APK 版本：
+Dockerfile 固定 Python 基底映像 digest、Alpine 3.24、FFmpeg `8.1.3-r0` 及以下 APK 版本：
 
-`brotli-libs=1.2.1-r0`、`krb5-libs=1.22.3-r0`、`libexpat=2.10.0-r0`、`libx11=1.8.14-r0`、`musl=1.2.6-r3`、`musl-utils=1.2.6-r3`、`zlib=1.4-r0`。
+`pcre2=10.49-r0`、`brotli-libs=1.2.1-r0`、`krb5-libs=1.22.3-r0`、`libexpat=2.10.0-r0`、`libx11=1.8.14-r0`、`musl=1.2.6-r3`、`musl-utils=1.2.6-r3`、`zlib=1.4-r0`。
 
-缺少指定版本或相依衝突時停止建置，勿改用 `apk upgrade`、edge 或漏洞例外。修補後核對 APK 清單、`ffmpeg -version`、授權聲明與 smoke 版本檢查。依上節重新驗證候選映像、縮圖和媒體交付，不得沿用修補前的掃描結果。只回退至已驗證的映像。
+缺少指定版本或相依衝突時停止建置，勿改用 `apk upgrade`、edge 或漏洞例外。修補後核對 APK 清單、`ffmpeg -version`、授權聲明與 smoke 版本檢查。依[升級與 rollback](#升級與-rollback)重新驗證候選映像、縮圖和媒體交付，不得沿用修補前的掃描結果。只回退至已驗證的映像。
 
 ## 自動化檢查
 
 依變更範圍執行；`<candidate-image>` 替換為已建置的唯一 candidate tag 或 image ID：
 
 ```bash
-uv run python scripts/verify_gallery_contract.py
+uv run --locked --extra dev python scripts/verify_gallery_contract.py
 docker compose config --quiet
-uv run python scripts/container_smoke.py
-uv run python scripts/check_nginx_config.py
-uv run python scripts/security_gate.py --image '<candidate-image>'
+uv run --locked --extra dev python scripts/container_smoke.py
+uv run --locked --extra dev python scripts/check_nginx_config.py
+uv run --locked --extra dev python scripts/security_gate.py --image '<candidate-image>'
 ```
 
 - `verify_gallery_contract.py` 為離線套件／adapter 驗證，不代表真實平台可用。
@@ -968,7 +967,7 @@ owner-controlled Story URL 須當下有效，通常約 24 小時內失效。不�
     story_args=(--instagram-story-file "$story_url_file")
   fi
   unset story_url
-  uv run python scripts/manual_smoke.py \
+  uv run --locked --extra dev python scripts/manual_smoke.py \
     --instagram-image 'https://www.instagram.com/p/OWNER_CONTROLLED_IMAGE/' \
     --instagram-reel 'https://www.instagram.com/reel/OWNER_CONTROLLED_REEL/' \
     --instagram-mixed 'https://www.instagram.com/p/OWNER_CONTROLLED_MIXED/' \
