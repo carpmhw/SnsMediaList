@@ -148,6 +148,7 @@ def test_static_assets_include_responsive_and_recovery_hooks() -> None:
     client = TestClient(create_app())
     css = client.get("/styles.css")
     javascript = client.get("/app.js")
+    downloads = client.get("/downloads.js")
 
     assert css.status_code == 200
     assert "@media" in css.text
@@ -160,8 +161,10 @@ def test_static_assets_include_responsive_and_recovery_hooks() -> None:
     assert "/api/extractions" in javascript.text
     assert "token_expired" in javascript.text
     assert "token_not_found" in javascript.text
-    assert "method: 'HEAD'" in javascript.text
-    assert ".blob()" not in javascript.text
+    # 預檢與批次下載拆到 downloads.js，仍由同源提供。
+    assert downloads.status_code == 200
+    assert "method: 'HEAD'" in downloads.text
+    assert ".blob()" not in javascript.text + downloads.text
     assert "--accent: light-dark(#0b5cad, #79b8ff)" in css.text
     assert ".workspace-hero" in css.text
     assert ".analysis-workbench" in css.text
@@ -174,15 +177,19 @@ def test_static_assets_expose_safe_group_selection_download_hooks() -> None:
     """Verify selected downloads retain native same-origin streaming boundaries."""
     client = TestClient(create_app())
     javascript = client.get("/app.js")
+    downloads = client.get("/downloads.js")
+    writer = client.get("/folder-writer.js")
 
     assert javascript.status_code == 200
+    assert downloads.status_code == 200
+    assert writer.status_code == 200
     assert "selection-toolbar" in javascript.text
     assert "media-selection" in javascript.text
-    assert "BATCH_DOWNLOAD_DELAY_MS = 500" in javascript.text
+    assert "BATCH_DOWNLOAD_DELAY_MS = 500" in downloads.text
     assert "selectedIndices" in javascript.text
-    assert "method: 'HEAD'" in javascript.text
-    assert "anchor.remove()" in javascript.text
-    assert ".blob()" not in javascript.text
+    assert "method: 'HEAD'" in downloads.text
+    assert "anchor.remove()" in downloads.text
+    assert ".blob()" not in javascript.text + downloads.text + writer.text
 
 
 def test_static_assets_expose_group_local_safe_status_hooks() -> None:
@@ -246,17 +253,24 @@ def test_static_assets_expose_bounded_batch_parser() -> None:
 
 def test_javascript_coordinates_token_previews_without_buffering_media() -> None:
     """Verify static client code keeps preview work bounded and cancellable."""
-    javascript = TestClient(create_app()).get("/app.js")
+    client = TestClient(create_app())
+    javascript = client.get("/app.js")
+    preview = client.get("/preview.js")
+    queue = client.get("/analysis-queue.js")
 
     assert javascript.status_code == 200
-    assert "previewQueue" in javascript.text
-    assert "activePreview" in javascript.text
-    assert "extractionGeneration" in javascript.text
+    assert preview.status_code == 200
+    # 排程狀態集中在 preview.js；入口只負責在清空與群組就緒時呼叫。
+    assert "previewQueue" in preview.text
+    assert "activePreview" in preview.text
+    # 分析世代由批次佇列模組持有，單筆分析與清空透過它推進。
+    assert queue.status_code == 200
+    assert "extractionGeneration" in queue.text
     assert "pumpPreviewQueue" in javascript.text
     assert "cancelPreviewLoading" in javascript.text
-    assert "PREVIEW_RETRY_DELAY_MS = 1000" in javascript.text
-    assert "removeAttribute('src')" in javascript.text
-    assert ".blob()" not in javascript.text
+    assert "PREVIEW_RETRY_DELAY_MS = 1000" in preview.text
+    assert "removeAttribute('src')" in preview.text
+    assert ".blob()" not in javascript.text + preview.text
 
 
 def test_local_preview_placeholder_is_served_same_origin() -> None:

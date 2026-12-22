@@ -33,6 +33,10 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# 前端靜態檔與同源 ES module 須隨安裝包提供，否則以 wheel 安裝時首頁無法載入。
+[tool.setuptools.package-data]
+sns_media_list = ["static/*"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 asyncio_mode = "auto"

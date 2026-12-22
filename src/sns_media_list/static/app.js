@@ -1,5 +1,10 @@
 import { createMediaViewer } from './viewer.js';
 import { buildBookmarklet, consumeSourceFragment } from './bookmarklet.js';
+import { createAnalysisQueue } from './analysis-queue.js';
+import { createDownloads } from './downloads.js';
+import {
+  cancelPreviewLoading, createFallbackTile, invalidateGroupPreviews, pumpPreviewQueue, queuePreview,
+} from './preview.js';
 
 const sourceEntry = consumeSourceFragment(window.location, window.history);
 
@@ -48,20 +53,10 @@ const quickClear = document.querySelector('#quick-clear');
 const quickStop = document.querySelector('#quick-stop');
 const quickDownload = document.querySelector('#quick-download');
 const LOCAL_PREVIEW_URL = '/placeholder.svg';
-const PREVIEW_RETRY_DELAY_MS = 1000;
-const BATCH_DOWNLOAD_DELAY_MS = 500;
 const MAX_BATCH_URLS = 5;
 let submittedUrl = '';
-let extractionGeneration = 0;
-let previewGeneration = 0;
-let previewQueue = [];
-let activePreview = null;
-const previewRetryTimers = new Set();
-let activeBatchRun = null;
-let lastBatchRun = null;
 let activeExtraction = null;
 let activeResultGroupIndex = 0;
-const activeDownloadRuns = new Set();
 const copyFeedbackStates = new WeakMap();
 const groupsByRoot = new WeakMap();
 let resultsInView = false;
@@ -71,6 +66,18 @@ let downloadDetailSequence = 0;
 const payloadDeadlines = new WeakMap();
 // 全頁唯一的期限更新排程；沒有任何需要更新的群組時清除。
 let expiryTimer = null;
+const analysisQueue = createAnalysisQueue({
+  elements: { status, queueStatus, queueProgress, queueItems, retryFailedButton, stopBatchButton, resultGroups },
+  isExtracting: () => activeExtraction !== null,
+  requestExtraction, renderResults, showResultGroup, setStatus, setAnalysisLoading, updateExtractionControls,
+  extractionMessage,
+});
+const {
+  preflightAndStartDownload, downloadSelectedMedia, stopDownloadRun, unprocessedIndices, renderReselectButton,
+  stopAll: stopAllDownloads, hasActive: hasActiveDownloads,
+} = createDownloads({
+  readApiError, setGroupStatus, updateSelectionUi, updateQuickActions, markItemExpired, offerGroupRecovery,
+});
 const viewer = createMediaViewer({
   /** 使用同一群組選取集合更新所有卡片與摘要。 */
   onSelection(group, index, checked) {
@@ -127,24 +134,6 @@ const EXTRACTION_MESSAGES = {
 function extractionMessage(error) {
   return Object.hasOwn(EXTRACTION_MESSAGES, error?.code) ? EXTRACTION_MESSAGES[error.code] : EXTRACTION_FALLBACK_MESSAGE;
 }
-
-// 卡片上的選取下載結果；原生交付刻意只說交給瀏覽器，不宣稱已儲存。
-const DOWNLOAD_STATE_TEXT = {
-  pending: '選取下載：未開始',
-  running: '選取下載：進行中',
-  saved: '選取下載：已儲存',
-  started: '選取下載：已交給瀏覽器',
-  interrupted: '選取下載：已中斷',
-};
-
-// 只列有證據的失敗原因；無法歸類時使用通用訊息，不顯示底層錯誤內容。
-const DOWNLOAD_FAILURE_TEXT = {
-  expired: '下載參照已過期',
-  transfer: '傳輸錯誤',
-  permission: '沒有資料夾或檔案權限',
-  write: '無法寫入檔案',
-  unknown: '無法完成',
-};
 
 /**
  * 依首次出現順序解析非空白 URL（去頭尾空白後完全相等才算重複），並保留整批驗證錯誤。
@@ -292,7 +281,7 @@ function setFieldError(field, errorElement, message) {
 
 /** 依目前 extraction 與 batch 狀態，統一鎖定或恢復可啟動分析的控制項；提前重新分析另受本組下載鎖定。 */
 function updateExtractionControls() {
-  const locked = activeExtraction !== null || activeBatchRun !== null;
+  const locked = activeExtraction !== null || analysisQueue.active !== null;
   button.disabled = locked;
   batchButton.disabled = locked;
   retryFailedButton.disabled = locked;
@@ -307,145 +296,8 @@ function updateExtractionControls() {
 /** 切換分析工作台的骨架與可存取忙碌狀態。 */
 function setAnalysisLoading(loading) {
   analysisWorkbench.setAttribute('aria-busy', String(loading));
-  analysisLoading.setAttribute('aria-live', activeBatchRun ? 'off' : 'polite');
+  analysisLoading.setAttribute('aria-live', analysisQueue.active ? 'off' : 'polite');
   analysisLoading.hidden = !loading;
-}
-
-/** 確認 callback 仍屬於目前可更新介面的批次執行。 */
-function isCurrentBatchRun(run) {
-  return activeBatchRun === run && extractionGeneration === run.generation;
-}
-
-/** 將 queue item 的內部狀態轉成不僅依賴顏色的可讀文字。 */
-function queueStateLabel(state) {
-  return {
-    pending: '等待中',
-    running: '執行中',
-    success: '成功',
-    error: '失敗',
-    stopped: '已停止',
-  }[state] || '等待中';
-}
-
-/**
- * 由項目狀態衍生進度及終態，僅由工作台外的狀態區公告批次生命週期。
- * 最近一次批次的成功列提供媒體數與前往結果、失敗列提供重試；重繪時把焦點還原到同一列，
- * 原操作消失時改落在該列其他可用操作或狀態文字，避免焦點掉回 body。
- */
-function renderBatchQueue(run) {
-  const counts = { pending: 0, running: 0, success: 0, error: 0, stopped: 0 };
-  for (const item of run.items) counts[item.state] += 1;
-  const total = run.items.length;
-  const processed = counts.success + counts.error;
-  const summary = `已處理 ${processed} / ${total}，成功 ${counts.success}、失敗 ${counts.error}、已停止 ${counts.stopped}。`;
-  let state = 'loading';
-  let message = '正在準備批次分析。';
-  if (counts.running) {
-    const runningIndex = run.items.findIndex(
-      /** 只公告執行中項目的來源序號，不將來源 URL 加入狀態訊息。 */
-      item => item.state === 'running');
-    message = run.stopped
-      ? `正在停止批次分析，等待第 ${runningIndex + 1} 項完成。`
-      : `正在分析第 ${runningIndex + 1} 項。`;
-  } else if (!counts.pending) {
-    if (run.stopped) {
-      state = 'info';
-      message = '批次已停止。';
-    } else if (counts.error === total) {
-      state = 'error';
-      message = '批次全部失敗，請查看各項錯誤後重試。';
-    } else {
-      state = counts.error ? 'info' : 'success';
-      message = counts.error ? '批次已完成，部分項目失敗。' : '批次已完成。';
-    }
-    if (counts.success) message += '可下載成功項目的媒體。';
-  }
-  message += summary;
-  if (status.textContent !== message || status.dataset.state !== state) {
-    setStatus(message, state);
-  }
-  queueStatus.hidden = false;
-  queueProgress.textContent = summary;
-  const focused = document.activeElement;
-  const focusRow = queueItems.contains(focused)
-    ? Array.prototype.indexOf.call(queueItems.children, focused.closest('li')) : -1;
-  const focusAction = focusRow >= 0 ? focused.dataset.action : undefined;
-  const actionable = run === lastBatchRun;
-  const locked = activeExtraction !== null || activeBatchRun !== null;
-  /** 清單保留可閱讀的逐項結果，但不另作整份 live announcement。 */
-  queueItems.replaceChildren(...run.items.map((item, index) => {
-    const row = document.createElement('li');
-    row.className = 'queue-item';
-    row.dataset.state = item.state;
-    const url = document.createElement('span');
-    url.className = 'queue-item-url';
-    url.textContent = `${index + 1}. ${item.url}`;
-    const state = document.createElement('strong');
-    state.className = 'queue-item-state';
-    state.tabIndex = -1;
-    state.textContent = queueStateLabel(item.state);
-    row.append(url, state);
-    if (item.state === 'success' && Number.isInteger(item.mediaCount)) {
-      const count = document.createElement('span');
-      count.className = 'queue-item-count';
-      count.textContent = `${item.mediaCount} 個媒體`;
-      row.append(count);
-    }
-    if (actionable && item.state === 'success' && item.group?.root.isConnected) {
-      const groupNumber = Array.prototype.indexOf.call(resultGroups.children, item.group.root) + 1;
-      const goto = document.createElement('button');
-      goto.type = 'button';
-      goto.className = 'text-button';
-      goto.dataset.action = 'goto';
-      goto.textContent = '前往結果';
-      goto.setAttribute('aria-label', `前往結果，第 ${groupNumber} 組`);
-      goto.addEventListener('click', () => showResultGroup(item.group));
-      row.append(goto);
-    }
-    if (actionable && item.state === 'error') {
-      const retry = document.createElement('button');
-      retry.type = 'button';
-      retry.className = 'text-button';
-      retry.dataset.action = 'retry';
-      retry.textContent = '重試';
-      retry.disabled = locked;
-      retry.setAttribute('aria-label', `重試佇列第 ${index + 1} 項`);
-      retry.addEventListener('click', () => retryBatchItems([index]));
-      row.append(retry);
-    }
-    if (item.errorMessage) {
-      const errorMessage = document.createElement('span');
-      errorMessage.className = 'queue-item-error';
-      errorMessage.textContent = item.errorMessage;
-      row.append(errorMessage);
-    }
-    return row;
-  }));
-  retryFailedButton.hidden = !actionable || activeBatchRun === run || counts.error === 0;
-  retryFailedButton.disabled = locked;
-  if (focusRow >= 0) {
-    const row = queueItems.children[focusRow];
-    const target = row.querySelector(`[data-action="${focusAction}"]:not(:disabled)`)
-      || row.querySelector('[data-action]:not(:disabled)')
-      || row.querySelector('.queue-item-state');
-    target.focus();
-  }
-}
-
-/** 只把指定的失敗列改回等待中並沿用同一循序排程；成功與已停止列不重送，不自動重試。 */
-function retryBatchItems(indices) {
-  const run = lastBatchRun;
-  if (!run || activeExtraction || activeBatchRun) {
-    return;
-  }
-  for (const index of indices) {
-    const item = run.items[index];
-    if (item.state === 'error') {
-      item.state = 'pending';
-      delete item.errorMessage;
-    }
-  }
-  runBatch(run);
 }
 
 /** 從佇列成功列定位到對應群組：設為目前組並聚焦標題，不重新分析；平滑捲動遵守減少動態偏好。 */
@@ -460,11 +312,6 @@ function showResultGroup(group) {
   updateResultGroupNavigation();
 }
 
-/** 找出原佇列中排在此項之後、仍在頁面上的第一個成功群組，作為補回結果的插入位置。 */
-function nextBatchResultRoot(run, index) {
-  return run.items.slice(index + 1).find(item => item.group?.root.isConnected)?.group.root ?? null;
-}
-
 /** 群組插入後依 DOM 順序原地更新各群組名稱中的組號，不重建內容以保留選取與傳輸。 */
 function renumberResultGroups() {
   Array.prototype.forEach.call(resultGroups.children, (root, index) => {
@@ -476,16 +323,6 @@ function renumberResultGroups() {
       element.textContent = element.textContent.replace(/第 \d+ 組/, label);
     }
   });
-}
-
-/** 將目前 run 所有尚未開始的 queue item 安全標記為已停止。 */
-function stopPendingBatchItems(run) {
-  for (const item of run.items) {
-    if (item.state === 'pending') {
-      item.state = 'stopped';
-    }
-  }
-  renderBatchQueue(run);
 }
 
 /**
@@ -572,7 +409,7 @@ function setAnalysisMode(mode) {
 
 /** 解析批次欄位並建立新佇列；整批驗證失敗時只標示欄位，不送出任何請求。 */
 async function analyzeBatch() {
-  if (activeExtraction || activeBatchRun) {
+  if (activeExtraction || analysisQueue.active) {
     return;
   }
   const parsed = parseBatchUrls(batchInput.value);
@@ -583,83 +420,7 @@ async function analyzeBatch() {
     return;
   }
   setFieldError(batchInput, batchInputError, '');
-  const run = { generation: 0, stopped: false, items: parsed.urls.map(url => ({ url, state: 'pending' })) };
-  lastBatchRun = run;
-  await runBatch(run);
-}
-
-/**
- * 依原佇列順序循序執行所有等待中的項目，首輪與重試共用；每筆保留獨立生命週期與結果。
- * 成功結果插在原佇列較後項目的群組之前，使補回的群組維持原順序。
- */
-async function runBatch(run) {
-  run.generation = ++extractionGeneration;
-  run.stopped = false;
-  activeBatchRun = run;
-  updateExtractionControls();
-  stopBatchButton.hidden = false;
-  stopBatchButton.disabled = false;
-  renderBatchQueue(run);
-  setAnalysisLoading(true);
-  try {
-    for (const [index, item] of run.items.entries()) {
-      if (!isCurrentBatchRun(run)) {
-        return;
-      }
-      if (run.stopped) {
-        stopPendingBatchItems(run);
-        break;
-      }
-      if (item.state !== 'pending') {
-        continue;
-      }
-      item.state = 'running';
-      renderBatchQueue(run);
-      try {
-        const payload = await requestExtraction(item.url);
-        if (!isCurrentBatchRun(run)) {
-          return;
-        }
-        if (payload) {
-          item.state = 'success';
-          item.mediaCount = payload.media.length;
-          item.group = renderResults(payload, false, null, nextBatchResultRoot(run, index));
-        } else {
-          item.state = 'error';
-        }
-      } catch (error) {
-        if (!isCurrentBatchRun(run)) {
-          return;
-        }
-        item.state = 'error';
-        item.errorMessage = extractionMessage(error);
-      }
-      renderBatchQueue(run);
-      if (run.stopped) {
-        stopPendingBatchItems(run);
-        break;
-      }
-    }
-  } finally {
-    setAnalysisLoading(false);
-    if (activeBatchRun === run) {
-      activeBatchRun = null;
-      stopBatchButton.hidden = true;
-      updateExtractionControls();
-      // 結束後重繪一次以顯示重試與前往結果；相同終態不會重複公告。
-      renderBatchQueue(run);
-    }
-  }
-}
-
-/** 停止目前批次中尚未開始的項目，並讓執行中的請求正常完成。 */
-function stopBatch() {
-  if (!activeBatchRun) {
-    return;
-  }
-  activeBatchRun.stopped = true;
-  stopBatchButton.disabled = true;
-  stopPendingBatchItems(activeBatchRun);
+  await analysisQueue.start(parsed.urls);
 }
 
 /** Update the inline status region without exposing raw API details. */
@@ -687,12 +448,8 @@ function setStatus(message, state = 'info', canReanalyze = false) {
 function clearResults() {
   viewer.close();
   // 舊批次的群組即將移除，前往結果與重試入口一併失效。
-  lastBatchRun = null;
-  for (const action of queueItems.querySelectorAll('[data-action]')) action.remove();
-  retryFailedButton.hidden = true;
-  for (const run of activeDownloadRuns) {
-    stopDownloadRun(run);
-  }
+  analysisQueue.forget();
+  stopAllDownloads();
   cancelPreviewLoading();
   results.hidden = true;
   resultGroups.replaceChildren();
@@ -822,30 +579,6 @@ function syncResultGroupNavigation() {
   updateResultGroupNavigation();
 }
 
-/** Cancel all preview work belonging to the currently displayed result. */
-function cancelPreviewLoading() {
-  previewGeneration += 1;
-  previewQueue = [];
-  if (activePreview) {
-    activePreview.image.removeAttribute('src');
-    activePreview = null;
-  }
-  for (const timer of previewRetryTimers) {
-    window.clearTimeout(timer);
-  }
-  previewRetryTimers.clear();
-}
-
-/** 使單一群組的 preview 工作失效，不取消其他可見群組的佇列。 */
-function invalidateGroupPreviews(group) {
-  group.generation += 1;
-  previewQueue = previewQueue.filter(entry => entry.group !== group);
-  if (activePreview?.group === group) {
-    activePreview.image.removeAttribute('src');
-    activePreview = null;
-  }
-}
-
 /** 將有效媒體秒數格式化為 MM:SS 或 HH:MM:SS。 */
 function formatDuration(duration) {
   if (!Number.isFinite(duration) || duration < 0) {
@@ -924,98 +657,6 @@ async function copyFilename(filename, button) {
   copyFeedbackStates.set(button, { message, timer });
 }
 
-/** 依證據建立本機回退圖塊：沒有預覽來源時標示沒有縮圖，用盡重試才標示預覽載入失敗。 */
-function createFallbackTile(media, failed = false) {
-  const fallback = document.createElement('div');
-  fallback.className = 'fallback-tile';
-  const text = document.createElement('div');
-  const title = document.createElement('strong');
-  title.textContent = media.media_type === 'video' ? '影片' : '媒體';
-  const detail = document.createElement('span');
-  detail.textContent = failed
-    ? '預覽載入失敗，仍可檢視或下載原始檔案。'
-    : '沒有縮圖，仍可檢視或下載原始檔案。';
-  text.append(title, detail);
-  fallback.append(text);
-  return fallback;
-}
-
-/** Check whether a queued preview still belongs to the visible extraction result. */
-function isCurrentPreviewEntry(entry) {
-  return (
-    entry.generation === previewGeneration &&
-    entry.groupGeneration === entry.group.generation &&
-    entry.image.isConnected &&
-    entry.group.root.isConnected &&
-    entry.group.root.contains(entry.image) &&
-    entry.visual.contains(entry.image)
-  );
-}
-
-/** 只替換失敗預覽並標示預覽失敗，保留同卡片的選取控制、焦點與媒體資訊。 */
-function replacePreviewWithFallback(entry) {
-  if (!isCurrentPreviewEntry(entry)) {
-    return;
-  }
-  entry.visual.dataset.previewState = 'failed';
-  entry.image.replaceWith(createFallbackTile({ media_type: entry.mediaType }, true));
-}
-
-/** Queue one retry after the minimum delay advertised by local rate limits. */
-function schedulePreviewRetry(entry) {
-  const timer = window.setTimeout(() => {
-    previewRetryTimers.delete(timer);
-    if (!isCurrentPreviewEntry(entry)) {
-      return;
-    }
-    previewQueue.push(entry);
-    pumpPreviewQueue();
-  }, PREVIEW_RETRY_DELAY_MS);
-  previewRetryTimers.add(timer);
-}
-
-/** 完成一次預覽嘗試並推進有界佇列；成功即解除骨架，失敗在重試延遲期間維持排隊狀態。 */
-function completePreviewAttempt(entry, loaded) {
-  if (!isCurrentPreviewEntry(entry)) {
-    return;
-  }
-  if (loaded) {
-    entry.visual.dataset.previewState = 'loaded';
-  }
-  if (activePreview !== entry) {
-    if (!loaded) {
-      replacePreviewWithFallback(entry);
-    }
-    return;
-  }
-  activePreview = null;
-  if (loaded) {
-    pumpPreviewQueue();
-    return;
-  }
-  if (entry.attempts < 2) {
-    schedulePreviewRetry(entry);
-  } else {
-    replacePreviewWithFallback(entry);
-  }
-  pumpPreviewQueue();
-}
-
-/** Start the next valid opaque preview while keeping one request active. */
-function pumpPreviewQueue() {
-  if (activePreview || previewQueue.length === 0) {
-    return;
-  }
-  const entry = previewQueue.shift();
-  if (!isCurrentPreviewEntry(entry)) {
-    pumpPreviewQueue();
-    return;
-  }
-  activePreview = entry;
-  entry.attempts += 1;
-  entry.image.src = entry.url;
-}
-
 /**
  * 建立來源順序卡片，讓選取與操作依項目及群組編號命名。
  * 資訊放在預覽下方避免遮圖；縮圖點擊沿用檢視按鈕作為入口與焦點返回點，
@@ -1044,19 +685,7 @@ function renderMediaCard(group, media, index, groupNumber) {
     image.alt = `${media.media_type === 'video' ? '影片' : '圖片'} ${index + 1} 預覽`;
     image.dataset.mediaType = media.media_type;
     visual.append(image);
-    const entry = {
-      generation: previewGeneration,
-      groupGeneration: group.generation,
-      group,
-      image,
-      mediaType: media.media_type,
-      url: media.preview_url,
-      visual,
-      attempts: 0,
-    };
-    image.addEventListener('load', () => completePreviewAttempt(entry, true));
-    image.addEventListener('error', () => completePreviewAttempt(entry, false));
-    previewQueue.push(entry);
+    queuePreview(group, image, visual, media);
   } else {
     visual.dataset.previewState = 'none';
     visual.append(createFallbackTile(media));
@@ -1248,7 +877,7 @@ function updateSelectionUi(group) {
   group.retryFailuresButton.disabled = blocked;
   group.reselectButton.disabled = Boolean(group.downloadRun);
   const proactive = group.recovery?.querySelector('.re-analyze[data-proactive]');
-  if (proactive) proactive.disabled = blocked || activeExtraction !== null || activeBatchRun !== null;
+  if (proactive) proactive.disabled = blocked || activeExtraction !== null || analysisQueue.active !== null;
   for (const checkbox of group.root.querySelectorAll('.media-selection')) {
     checkbox.checked = group.selectedIndices.has(Number(checkbox.dataset.mediaIndex));
   }
@@ -1261,367 +890,6 @@ function replaceSelection(group, predicate) {
     group.payload.media.flatMap((media, index) => (predicate(media) ? [index] : [])),
   );
   updateSelectionUi(group);
-}
-
-/** 在不接觸上游媒體 body 的前提下檢查同源下載 token。 */
-async function preflightDownload(media, signal) {
-  const preflight = await fetch(media.download_url, {
-    method: 'HEAD',
-    credentials: 'same-origin',
-    cache: 'no-store',
-    signal,
-  });
-  if (!preflight.ok) {
-    throw await readApiError(preflight);
-  }
-}
-
-/** 在預檢成功後啟動原生下載；呼叫端的 assertActive 在交接前確認工作仍有效，失效時不再建立連結。 */
-async function preflightAndStartDownload(media, signal = undefined, assertActive = () => {}) {
-  await preflightDownload(media, signal);
-  assertActive();
-  const anchor = document.createElement('a');
-  anchor.href = media.download_url;
-  anchor.download = media.filename || 'media-file';
-  anchor.rel = 'noreferrer';
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-}
-
-/** 在入口一次判斷資料夾選擇、寫入及串流必要能力，不依瀏覽器品牌推測。 */
-function supportsFolderDownloads() {
-  return window.isSecureContext
-    && typeof window.showDirectoryPicker === 'function'
-    && typeof window.FileSystemFileHandle?.prototype.createWritable === 'function'
-    && typeof window.ReadableStream === 'function'
-    && 'body' in Response.prototype
-    && Object.getOwnPropertyDescriptor(Response.prototype, 'body')?.get !== undefined
-    && typeof window.AbortController === 'function';
-}
-
-/** 防止已停止、被替換或脫離頁面的批次繼續產生檔案與更新結果。 */
-function assertDownloadActive(run) {
-  if (run.stopped || run.group.downloadRun !== run || !run.group.root.isConnected) {
-    throw new DOMException('下載已停止', 'AbortError');
-  }
-}
-
-/** 停止受控網路工作；已交給瀏覽器或已關閉的檔案不會被撤回。 */
-function stopDownloadRun(run) {
-  run.stopped = true;
-  run.controller?.abort();
-}
-
-/** 低頻更新單檔傳輸資訊，逐 chunk bytes 不送入 live status 造成重複朗讀。 */
-function renderDownloadProgress(run, received, length, force = false) {
-  assertDownloadActive(run);
-  const now = performance.now();
-  if (!force && now - run.lastProgressUpdate < 200) {
-    return;
-  }
-  run.lastProgressUpdate = now;
-  const progress = run.group.downloadProgress;
-  progress.hidden = false;
-  const size = received < 1024 ? `${received} bytes` : `${(received / 1048576).toFixed(2)} MB`;
-  let detail = `第 ${run.index + 1} / ${run.total} 個檔案，已接收 ${size}`;
-  if (length > 0) {
-    const percent = Math.min(100, Math.floor(received / length * 100));
-    progress.value = percent;
-    detail += ` / ${length} bytes（${percent}%）`;
-  } else {
-    progress.removeAttribute('value');
-  }
-  run.group.downloadDetail.textContent = detail;
-}
-
-/** 在選定資料夾尋找有界的非覆寫名稱，查詢失敗不當成檔案不存在。 */
-async function createDownloadFile(run, filename) {
-  const suffixAt = filename.lastIndexOf('.');
-  const base = suffixAt > 0 ? filename.slice(0, suffixAt) : filename;
-  const extension = suffixAt > 0 ? filename.slice(suffixAt) : '';
-  for (let index = 0; index < 1000; index += 1) {
-    assertDownloadActive(run);
-    const name = index === 0 ? filename : `${base} (${index})${extension}`;
-    if (run.names.has(name)) {
-      continue;
-    }
-    let exists = true;
-    try {
-      await run.directory.getFileHandle(name);
-    } catch (error) {
-      if (error.name === 'NotFoundError') {
-        exists = false;
-      } else if (error.name !== 'TypeMismatchError') {
-        throw error;
-      }
-    }
-    assertDownloadActive(run);
-    if (!exists) {
-      run.names.add(name);
-      return await run.directory.getFileHandle(name, { create: true });
-    }
-  }
-  throw new Error('無可用檔名');
-}
-
-/** 將一個同源媒體逐段寫入檔案；失敗中止未提交內容並釋放串流。 */
-async function downloadToFolder(run, media) {
-  let reader = null;
-  let writable = null;
-  let closed = false;
-  let ended = false;
-  let diskOperation = false;
-  try {
-    await preflightDownload(media, run.controller.signal);
-    assertDownloadActive(run);
-    const response = await fetch(media.download_url, {
-      credentials: 'same-origin', cache: 'no-store', signal: run.controller.signal,
-    });
-    if (!response.ok) {
-      throw await readApiError(response);
-    }
-    reader = response.body.getReader();
-    assertDownloadActive(run);
-    const lengthHeader = response.headers.get('content-length');
-    const length = lengthHeader !== null && /^[0-9]+$/.test(lengthHeader)
-      && Number.isSafeInteger(Number(lengthHeader)) ? Number(lengthHeader) : null;
-    renderDownloadProgress(run, 0, length, true);
-    diskOperation = true;
-    const file = await createDownloadFile(run, media.filename || 'media-file');
-    assertDownloadActive(run);
-    writable = await file.createWritable();
-    assertDownloadActive(run);
-    diskOperation = false;
-    let received = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      assertDownloadActive(run);
-      if (done) {
-        ended = true;
-        break;
-      }
-      received += value.byteLength;
-      if (length !== null && received > length) {
-        throw new Error('媒體長度不符');
-      }
-      renderDownloadProgress(run, received, length, received === value.byteLength);
-      diskOperation = true;
-      await writable.write(value);
-      assertDownloadActive(run);
-      diskOperation = false;
-    }
-    if (length !== null && received !== length) {
-      throw new Error('媒體長度不符');
-    }
-    renderDownloadProgress(run, received, length, true);
-    run.group.downloadDetail.textContent = '正在完成儲存...';
-    diskOperation = true;
-    await writable.close();
-    closed = true;
-    // close 成功即已提交；即使此時停止，仍回報本檔成功，由 caller 決定是否繼續。
-  } catch (error) {
-    run.fatal ||= diskOperation && !run.stopped;
-    // 依失敗發生的階段歸類：磁碟階段再分權限與寫入，其餘皆為預檢或傳輸階段。
-    run.failureReason = diskOperation
-      ? (error?.name === 'NotAllowedError' || error?.name === 'SecurityError' ? 'permission' : 'write')
-      : 'transfer';
-    throw error;
-  } finally {
-    if (reader) {
-      if (!ended) {
-        try {
-          await reader.cancel();
-        } catch (_error) {
-          // 已中斷的網路串流可能再次拒絕 cancel，不覆蓋原始失敗。
-        }
-      }
-      reader.releaseLock();
-    }
-    if (writable && !closed) {
-      try {
-        await writable.abort();
-      } catch (_error) {
-        run.fatal = true;
-      }
-    }
-  }
-}
-
-/**
- * 依能力選擇資料夾或原生模式，固定快照、來源順序與群組狀態；計數放在 run 上供固定操作列讀取。
- * 傳入 retryIndices 時只處理該失敗快照而不讀勾選。批次結束後記下確定失敗的項目索引與原因，
- * 已啟動、已儲存、停止時進行中及未處理的項目都不列入；取消選資料夾則保留前次清單。
- * 每項另記最近一次結果（未開始、進行中、已儲存／已交給瀏覽器、已中斷或失敗原因），
- * 摘要中的未處理數即為本批已中斷加未開始的項目數。本組重新分析尚未結束時一律不啟動。
- */
-async function downloadSelectedMedia(group, retryIndices = null) {
-  // 固定列以 aria-disabled 保留焦點仍可點擊，入口須再攔截本組更新中的情況。
-  if (group.downloadRun || group.refreshing) {
-    return;
-  }
-  const indices = retryIndices
-    ?? group.payload.media.flatMap((_media, index) => (group.selectedIndices.has(index) ? [index] : []));
-  const selectedMedia = indices.map(index => group.payload.media[index]);
-  const failures = [];
-  if (selectedMedia.length === 0) {
-    return;
-  }
-  const run = {
-    group, stopped: false, fatal: false, names: new Set(), directory: null,
-    index: 0, total: selectedMedia.length, lastProgressUpdate: 0, started: 0, unavailable: 0,
-    mode: supportsFolderDownloads() ? 'folder' : 'native',
-    controller: typeof AbortController === 'function' ? new AbortController() : null,
-  };
-  group.downloadRun = run;
-  activeDownloadRuns.add(run);
-  setGroupStatus(group, '');
-  group.downloadSummary.dataset.state = 'info';
-  updateSelectionUi(group);
-  let needsRecovery = false;
-  try {
-    if (run.mode === 'folder') {
-      group.downloadSummary.textContent = '正在選擇資料夾...';
-      // 必須在點擊的使用者啟動期間呼叫 picker，不得先 await 預檢。
-      run.directory = await window.showDirectoryPicker({ mode: 'readwrite' });
-      assertDownloadActive(run);
-    }
-    // 資料夾模式到取得授權後才初始化，取消挑選時保留先前各項結果；本批以外的項目不受影響。
-    for (const index of indices) setDownloadState(run, index, 'pending');
-    if (run.directory) {
-      group.stopDownloadButton.hidden = false;
-      group.stopDownloadButton.disabled = false;
-      updateQuickActions();
-    }
-    for (const [index, media] of selectedMedia.entries()) {
-      assertDownloadActive(run);
-      run.index = index;
-      if (run.directory) {
-        group.downloadSummary.textContent = `資料夾模式：已儲存 ${run.started} / ${selectedMedia.length}，失敗 ${run.unavailable}。`;
-      }
-      setDownloadState(run, indices[index], 'running');
-      let completed = false;
-      try {
-        if (run.directory) {
-          await downloadToFolder(run, media);
-        } else {
-          await preflightAndStartDownload(media, run.controller?.signal, () => assertDownloadActive(run));
-        }
-        run.started += 1;
-        completed = true;
-        // close 成功後即使已按停止也算已儲存，須在檢查停止前記錄。
-        setDownloadState(run, indices[index], run.directory ? 'saved' : 'started');
-        assertDownloadActive(run);
-        group.downloadSummary.textContent = run.directory
-          ? `已儲存 ${run.started} / ${selectedMedia.length}，失敗 ${run.unavailable}。`
-          : `${run.started} / ${selectedMedia.length} 個下載已啟動。`;
-        updateQuickActions();
-        if (!run.directory) {
-          await new Promise(resolve => window.setTimeout(resolve, BATCH_DOWNLOAD_DELAY_MS));
-        }
-      } catch (error) {
-        if (run.stopped) {
-          if (!completed) setDownloadState(run, indices[index], 'interrupted');
-          break;
-        }
-        run.unavailable += 1;
-        updateQuickActions();
-        const expired = error.code === 'token_expired' || error.code === 'token_not_found';
-        const reason = expired ? 'expired'
-          : run.directory ? run.failureReason
-            : error.code || error.name === 'TypeError' ? 'transfer' : 'unknown';
-        setDownloadState(run, indices[index], 'failed', reason);
-        failures.push({ index: indices[index], filename: media.filename, expired, reason });
-        if (expired) markItemExpired(group, indices[index]);
-        needsRecovery ||= expired;
-        if (run.fatal) {
-          break;
-        }
-      }
-    }
-    assertDownloadActive(run);
-    const summary = run.directory
-      ? `已儲存 ${run.started} / ${selectedMedia.length}，失敗 ${run.unavailable}，未處理 ${selectedMedia.length - run.started - run.unavailable}。${run.unavailable ? '可能留下空白檔案。' : ''}`
-      : `${run.started} 個下載已開始，${run.unavailable} 個無法啟動。${selectedMedia.length > 1 ? '瀏覽器可能需要允許多檔下載。' : ''}儲存位置及詢問依瀏覽器設定，實際進度請查看瀏覽器下載。`;
-    group.downloadSummary.textContent = summary;
-    group.downloadSummary.dataset.state = run.unavailable ? 'error' : 'success';
-  } catch (error) {
-    if (group.downloadRun === run && group.root.isConnected) {
-      group.downloadSummary.textContent = error.name === 'AbortError'
-        ? run.directory
-          ? `已停止下載。已儲存 ${run.started}，失敗 ${run.unavailable}，未處理 ${selectedMedia.length - run.started - run.unavailable}。可能留下空白檔案。`
-          : '已停止下載，未繼續啟動項目。'
-        : '無法使用所選資料夾，請檢查瀏覽器權限後重試。';
-    }
-  } finally {
-    activeDownloadRuns.delete(run);
-    if (group.downloadRun === run) {
-      group.downloadRun = null;
-      if (group.root.isConnected) {
-        if (needsRecovery) {
-          offerGroupRecovery(group);
-        }
-        if (run.mode === 'native' || run.directory) {
-          renderDownloadFailures(group, failures);
-        }
-        // 依本組逐項結果決定重選入口；取消挑選時結果未變，入口維持原狀。
-        renderReselectButton(group);
-        group.stopDownloadButton.hidden = true;
-        group.downloadProgress.hidden = true;
-        group.downloadDetail.textContent = '';
-        updateSelectionUi(group);
-      }
-    }
-  }
-}
-
-/** 顯示最近一次選取下載的確定失敗項目；只有非過期項目可重試，過期項目引導重新分析整組。 */
-function renderDownloadFailures(group, failures) {
-  group.downloadFailures = failures;
-  group.failureBox.hidden = failures.length === 0;
-  group.failureList.replaceChildren(...failures.map(item => {
-    const row = document.createElement('li');
-    row.textContent = `項目 ${String(item.index + 1).padStart(2, '0')} · ${item.filename}：${
-      item.expired ? '下載參照已過期，請重新分析此組。' : `${DOWNLOAD_FAILURE_TEXT[item.reason]}，可重試。`}`;
-    return row;
-  }));
-  const retryable = failures.filter(item => !item.expired).length;
-  group.retryFailuresButton.hidden = retryable === 0;
-  group.retryFailuresButton.textContent = `重試失敗項目（${retryable}）`;
-}
-
-/**
- * 記錄並顯示單一來源索引最近一次選取下載結果。只接受仍是本組目前批次的回呼，
- * 停止中的批次仍可結算，被替換、清空或離頁後的遲到回呼一律忽略，不能寫回新結果。
- */
-function setDownloadState(run, index, state, reason = null) {
-  const group = run.group;
-  if (group.downloadRun !== run || !group.root.isConnected) return;
-  group.downloadStates.set(index, { state, reason });
-  const node = group.root.querySelectorAll('.media-card .download-state')[index];
-  node.hidden = false;
-  node.dataset.state = state;
-  node.textContent = state === 'failed'
-    ? `選取下載失敗：${DOWNLOAD_FAILURE_TEXT[reason]}`
-    : DOWNLOAD_STATE_TEXT[state];
-}
-
-/**
- * 依來源順序列出本組最近結果為已中斷或未開始的索引，不含確定失敗項目，
- * 也排除之後經單檔下載或檢視確認失效的項目；逐項結果本身維持原批次紀錄不改寫。
- */
-function unprocessedIndices(group) {
-  return [...group.downloadStates]
-    .flatMap(([index, item]) => (
-      (item.state === 'interrupted' || item.state === 'pending') && !group.expiredIndices.has(index) ? [index] : []))
-    .sort((left, right) => left - right);
-}
-
-/** 以與點擊相同的候選清單更新重選入口的數量與顯示，候選歸零即隱藏。 */
-function renderReselectButton(group) {
-  const unprocessed = unprocessedIndices(group).length;
-  group.reselectButton.hidden = unprocessed === 0;
-  group.reselectButton.textContent = `選取未處理項目（${unprocessed}）`;
 }
 
 /**
@@ -1659,7 +927,7 @@ function offerGroupRecovery(group, proactive = false) {
   const groupNumber = Array.from(resultGroups.children).indexOf(group.root) + 1;
   button.setAttribute('aria-label', `重新分析此項，第 ${groupNumber} 組`);
   if (proactive) button.dataset.proactive = 'true';
-  button.disabled = activeExtraction !== null || activeBatchRun !== null
+  button.disabled = activeExtraction !== null || analysisQueue.active !== null
     || (proactive && Boolean(group.downloadRun));
   button.addEventListener('click', () => {
     if (proactive) {
@@ -1687,7 +955,7 @@ function offerGroupRecovery(group, proactive = false) {
  * 失敗或未送出時以同一 recoveryGeneration 解除，成功則由重新渲染重設，清空後的舊清理不影響新組。
  */
 async function reAnalyzeGroup(group, recoveryButton) {
-  if (activeExtraction || activeBatchRun) {
+  if (activeExtraction || analysisQueue.active) {
     return;
   }
   viewer.invalidate(group);
@@ -1877,10 +1145,10 @@ async function readApiError(response) {
 /** 分析目前 URL；批次項目保留既有群組，單筆分析取代全部舊結果。 */
 async function analyze(event, preserveResults = false) {
   event?.preventDefault();
-  if (activeExtraction || (activeBatchRun && !preserveResults)) {
+  if (activeExtraction || (analysisQueue.active && !preserveResults)) {
     return;
   }
-  const requestGeneration = ++extractionGeneration;
+  const requestGeneration = analysisQueue.nextGeneration();
   submittedUrl = input.value.trim();
   setFieldError(input, singleInputError, '');
   if (!preserveResults) {
@@ -1893,13 +1161,13 @@ async function analyze(event, preserveResults = false) {
     if (!payload) {
       return;
     }
-    if (requestGeneration !== extractionGeneration) {
+    if (!analysisQueue.isCurrentGeneration(requestGeneration)) {
       return;
     }
     renderResults(payload, !preserveResults);
     setStatus('準備就緒，請選擇個別下載。', 'success');
   } catch (error) {
-    if (requestGeneration !== extractionGeneration) {
+    if (!analysisQueue.isCurrentGeneration(requestGeneration)) {
       return;
     }
     const canReanalyze = error.code === 'token_expired' || error.code === 'token_not_found';
@@ -1945,20 +1213,12 @@ async function downloadMedia(group, media, downloadButton) {
  * 已交給瀏覽器的原生下載無法撤回，因此提醒文字不作此承諾。
  */
 function clearWorkspace() {
-  const busy = activeExtraction !== null || activeBatchRun !== null || activeDownloadRuns.size > 0;
+  const busy = activeExtraction !== null || analysisQueue.active !== null || hasActiveDownloads();
   if (busy && !window.confirm('分析或下載仍在進行。清空會停止尚未開始的分析與可控制的資料夾下載，並丟棄稍後回傳的結果；已交給瀏覽器的下載不會被撤回。確定要清空嗎？')) {
     return;
   }
-  extractionGeneration += 1;
-  if (activeBatchRun) {
-    activeBatchRun.stopped = true;
-    activeBatchRun = null;
-  }
-  stopBatchButton.hidden = true;
+  analysisQueue.reset();
   clearResults();
-  queueItems.replaceChildren();
-  queueProgress.textContent = '';
-  queueStatus.hidden = true;
   closeMultilinePrompt();
   input.value = '';
   batchInput.value = '';
@@ -2074,11 +1334,11 @@ form.addEventListener('submit', analyze);
 singleModeButton.addEventListener('click', () => setAnalysisMode('single'));
 batchModeButton.addEventListener('click', () => setAnalysisMode('batch'));
 batchButton.addEventListener('click', analyzeBatch);
-stopBatchButton.addEventListener('click', stopBatch);
+stopBatchButton.addEventListener('click', () => analysisQueue.stop());
 /** 只重試全部失敗列；焦點先移到批次進度標題，避免按鈕隱藏後焦點遺失。 */
 retryFailedButton.addEventListener('click', () => {
   queueHeading.focus();
-  retryBatchItems(lastBatchRun ? lastBatchRun.items.flatMap((item, index) => (item.state === 'error' ? [index] : [])) : []);
+  analysisQueue.retryFailed();
 });
 previousResultGroupButton.addEventListener('click', () => moveResultGroup(-1));
 nextResultGroupButton.addEventListener('click', () => moveResultGroup(1));
@@ -2119,9 +1379,7 @@ window.addEventListener('pageshow', refreshExpiryOnResume);
 /** 頁面離開時取消受控下載，不保證背景或跨重載持續執行。 */
 window.addEventListener('pagehide', () => {
   viewer.close(false);
-  for (const run of activeDownloadRuns) {
-    stopDownloadRun(run);
-  }
+  stopAllDownloads();
 });
 const bookmarklet = buildBookmarklet(location.origin + location.pathname);
 document.querySelector('#bookmarklet-link').href = bookmarklet;
