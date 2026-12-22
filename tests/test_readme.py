@@ -163,8 +163,14 @@ def test_readme_documents_explicit_mcp_activation_and_media_origins() -> None:
         "REST API 無論是否設定都維持相對連結",
         "deployment-owned override",
         "path prefix",
+        "帳號當下 Story 清單",
+        "最高 20 則",
+        "依 `code` 判讀",
+        "文案可能調整",
+        "重新擷取",
+        "OPERATIONS.md#client-端解讀結果",
     ):
-        assert text in section
+        assert text in section, text
     assert "SNS_MEDIA_MCP_ENABLED=true docker compose" not in section
 
 

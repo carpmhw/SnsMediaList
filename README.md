@@ -149,7 +149,9 @@ docker compose -f docker-compose.yaml -f docker-compose.mcp.yaml up -d --build
 
 MCP Client 的 endpoint 設為 `http://127.0.0.1:8000/mcp`。既有部署須沿用原 project 與全部 Cookie overlays；本機 Uvicorn 可用 `SNS_MEDIA_MCP_ENABLED=true` 環境變數。協定檢查、設定及回復流程見 [MCP 部署](OPERATIONS.md#mcp-部署)。
 
-Tool 只接受一個長度 1–2048 的 URL 字串，例如 `{"url":"https://x.com/example/status/123/"}`；帳號 Story 清單的上限與 Web 相同。結果包含來源資訊、檔名、媒體類型、尺寸／時長與 preview／download URL（[完整範例](OPERATIONS.md#工具輸入與結果)），不含媒體二進位、upstream URL、Cookie 或 raw extractor output，下載仍使用 `/api/media/{token}/download`。
+Tool 只接受一個長度 1–2048 的 URL 字串，例如 `{"url":"https://x.com/example/status/123/"}`；支援 Instagram 貼文、Reel、單則 Story、帳號當下 Story 清單與 X 單篇狀態。Story 清單最高 20 則，依管理者設定可能更低；超量時整次失敗，請改用單則連結。結果包含來源資訊、檔名、媒體類型、尺寸／時長與 preview／download URL（[完整範例](OPERATIONS.md#工具輸入與結果)），不含媒體二進位、upstream URL、Cookie 或 raw extractor output，下載仍使用 `/api/media/{token}/download`。
+
+失敗時回傳 `isError` 與只含 `code`、`message` 的文字 JSON。請**依 `code` 判讀**，不要比對 `message` 全文：訊息用來說明下一步，文案可能調整，錯誤碼與欄位則維持不變。各碼的意義見[常見錯誤](#常見錯誤)。媒體連結為短效，失效後須重新擷取；數量統計、空預覽與連結的處理範例見 [Client 端解讀結果](OPERATIONS.md#client-端解讀結果)。
 
 ### 絕對媒體連結
 

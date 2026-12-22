@@ -1,0 +1,165 @@
+{
+  "name": "extract_media",
+  "input_schema": {
+    "additionalProperties": false,
+    "description": "單一 URL 的嚴格 tool input，不接受 credentials 或額外欄位。",
+    "properties": {
+      "url": {
+        "maxLength": 2048,
+        "minLength": 1,
+        "title": "Url",
+        "type": "string"
+      }
+    },
+    "required": [
+      "url"
+    ],
+    "title": "McpExtractionInput",
+    "type": "object"
+  },
+  "output_schema": {
+    "$defs": {
+      "McpMediaItem": {
+        "additionalProperties": false,
+        "description": "只有公開 metadata 與可依明確 origin 投影的短效媒體連結。",
+        "properties": {
+          "media_type": {
+            "enum": [
+              "image",
+              "video"
+            ],
+            "title": "Media Type",
+            "type": "string"
+          },
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "width": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Width"
+          },
+          "height": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Height"
+          },
+          "duration": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Duration"
+          },
+          "preview_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Preview Url"
+          },
+          "download_url": {
+            "title": "Download Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "media_type",
+          "filename",
+          "download_url"
+        ],
+        "title": "McpMediaItem",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "穩定 structured result，不包含 upstream 或 token store 私有資料。",
+    "properties": {
+      "platform": {
+        "enum": [
+          "instagram",
+          "x"
+        ],
+        "title": "Platform",
+        "type": "string"
+      },
+      "post_url": {
+        "title": "Post Url",
+        "type": "string"
+      },
+      "author": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Author"
+      },
+      "description": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Description"
+      },
+      "unavailable_media_count": {
+        "default": 0,
+        "minimum": 0,
+        "title": "Unavailable Media Count",
+        "type": "integer"
+      },
+      "media": {
+        "items": {
+          "$ref": "#/$defs/McpMediaItem"
+        },
+        "maxItems": 20,
+        "title": "Media",
+        "type": "array"
+      }
+    },
+    "required": [
+      "platform",
+      "post_url",
+      "media"
+    ],
+    "title": "McpExtractionResult",
+    "type": "object"
+  }
+}

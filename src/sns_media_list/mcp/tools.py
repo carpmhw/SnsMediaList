@@ -14,22 +14,33 @@ from ..services.extraction_coordinator import ExtractionCoordinator
 from ..url_validation import platform_for_url
 from .models import McpExtractionInput, to_mcp_result
 
+# 每個公開碼固定對應一則訊息與下一步，用語與網頁指引一致；Client 應依 code 判讀，不比對文案。
 _PUBLIC_MESSAGES = {
     "invalid_request": "擷取參數無效；請提供一個長度 1–2048 的 URL 字串。",
-    "invalid_url": "網址無效。",
-    "unsupported_url": "僅接受支援的平台 HTTPS 單篇媒體網址。",
-    "post_unavailable": "貼文不存在或目前無法取得。",
-    "story_auth_required": "此 Story 需要 operator 配置 Instagram 驗證。",
-    "story_unavailable": "此 Story 目前無法取得。",
-    "platform_authentication_failed": "平台 session 無法使用，請聯絡 operator。",
-    "local_rate_limited": "本機擷取額度已用盡，請稍後再試。",
-    "upstream_rate_limited": "來源平台正在限流，請稍後再試。",
-    "extraction_timeout": "擷取逾時。",
-    "extraction_failed": "目前無法完成擷取。",
-    "no_media": "沒有可下載的支援媒體。",
-    "extraction_limit_exceeded": "媒體數量超過擷取上限。",
-    "capacity_exceeded": "媒體 token 容量不足，請稍後再試。",
-    "unsafe_destination": "來源連線未通過安全檢查。",
+    "invalid_url": "網址無效；請提供完整的 HTTPS 網址。",
+    "unsupported_url": (
+        "不支援此網址；請改用 Instagram 貼文、Reel、單則 Story、帳號當下 Story 清單"
+        "或 X 單篇狀態的 HTTPS 網址。帳號首頁、Stories tray 與 Highlights 不支援。"
+    ),
+    "post_unavailable": "貼文不存在、已刪除或目前無法讀取；請確認網址可正常開啟。",
+    "story_auth_required": ("此 Story 需要 Instagram 登入驗證，服務目前未設定；請聯絡服務管理者。"),
+    "story_unavailable": (
+        "目前無可取得的 Story，可能沒有可見內容、已過期、刪除或無權限；請確認內容仍存在。"
+    ),
+    "platform_authentication_failed": (
+        "平台驗證工作階段無法使用；請服務管理者核對平台登入設定，本工具不需要也不接受 Cookie。"
+    ),
+    "local_rate_limited": "本服務的分析請求額度或同時處理數已達上限；請稍候再試。",
+    "upstream_rate_limited": ("來源平台暫時限制存取；請過幾分鐘再重試，連續重試可能延長限制。"),
+    "extraction_timeout": "平台回應時間過長；請稍後再試。",
+    "extraction_failed": "目前無法完成擷取；請確認網址可正常開啟，稍後再試。",
+    "no_media": "沒有可下載的支援媒體；請改用含圖片或影片的網址。",
+    "extraction_limit_exceeded": (
+        "媒體數量超過服務上限（最高 20 項，依管理者設定可能更低），不會回傳部分結果。"
+        "若為帳號 Story 清單，請改用單則連結；若為單篇內容，請聯絡服務管理者確認上限。"
+    ),
+    "capacity_exceeded": "暫存結果容量已滿；請等先前擷取的連結到期釋放後再試。",
+    "unsafe_destination": "來源連線未通過安全檢查；請聯絡服務管理者。",
 }
 
 

@@ -303,6 +303,87 @@ services:
 
 [帳號 Story 清單](#帳號-story-清單)的 `post_url` 為帳號 Stories 標準網址，各則有獨立檔名與 token；超量回 `isError`，不回傳部分結果。
 
+### Client 端解讀結果
+
+工具只回傳逐項資料，沒有摘要或到期欄位；數量由 Client 自行計算。以下為合成結果：一張圖片、一個以影片表示的 X 動畫，另有一個不可用項目。
+
+```json
+{
+  "platform": "x",
+  "post_url": "https://x.com/example/status/123/",
+  "author": "example",
+  "description": null,
+  "unavailable_media_count": 1,
+  "media": [
+    {
+      "media_type": "image",
+      "filename": "x-example-123-01.jpg",
+      "width": 1200,
+      "height": 800,
+      "duration": null,
+      "preview_url": "/placeholder.svg",
+      "download_url": "/api/media/example-image-token/download"
+    },
+    {
+      "media_type": "video",
+      "filename": "x-example-123-02.mp4",
+      "width": 640,
+      "height": 360,
+      "duration": 3.2,
+      "preview_url": null,
+      "download_url": "/api/media/example-video-token/download"
+    }
+  ]
+}
+```
+
+`call_result` 為官方 Python SDK `call_tool()` 的回傳值：
+
+```python
+import json
+
+
+def summarize(call_result):
+    """成功時只回傳統計，失敗時只回傳公開錯誤碼；兩者都不含短效連結。"""
+    payload = json.loads(call_result.content[0].text)
+    if call_result.is_error:
+        return {"error": payload["code"]}
+    kinds = [item["media_type"] for item in payload["media"]]
+    previews = [item["preview_url"] for item in payload["media"]]
+    return {
+        "image": kinds.count("image"),
+        "video": kinds.count("video"),
+        "downloadable": len(kinds),
+        "unavailable": payload["unavailable_media_count"],
+        "without_preview": sum(
+            url is None or url.endswith("/placeholder.svg") for url in previews
+        ),
+        "order": kinds,
+    }
+
+
+def resolve_link(link, service_origin):
+    """相對連結只接到已知且可信的服務入口；絕對連結與空預覽原樣回傳。"""
+    if link is None or link.startswith("https://") or link.startswith("http://"):
+        return link
+    if service_origin is None or not link.startswith("/") or link.startswith("//"):
+        raise ValueError("需要可信的服務入口")
+    return service_origin.rstrip("/") + link
+```
+
+合成結果的摘要：
+
+```json
+{"image": 1, "video": 1, "downloadable": 2, "unavailable": 1, "without_preview": 2, "order": ["image", "video"]}
+```
+
+- **數量：** `media` 只含可下載項目並維持來源順序，不可用項目只計入 `unavailable_media_count`，兩者分開呈現。
+- **空預覽：** `preview_url` 為 null 或 `/placeholder.svg` 只表示沒有縮圖，不代表下載失敗。
+- **相對連結：** 服務入口由使用者或管理者提供，例如 `http://127.0.0.1:8000`；不要從回應標頭或貼文網址推導，也不要接在 `/mcp` 之後。已設定 `SNS_MEDIA_PUBLIC_BASE_URL` 時，直接使用回傳的絕對連結。私有服務不需要為此公開。
+- **連結失效：** 媒體連結回 404 或 410 時已無法使用，也不會自動更新。告知使用者，由使用者決定是否重新擷取；結果沒有期限欄位，不要猜測剩餘時間。
+- **錯誤：** 依 `code` 分流，不比對 `message` 文案。`extraction_limit_exceeded` 若來自帳號 Story 清單，改用單則連結；`platform_authentication_failed` 與 `story_auth_required` 請服務管理者處理；`local_rate_limited`、`upstream_rate_limited` 稍候再由使用者重試。完整說明見 [README 常見錯誤](README.md#常見錯誤)。
+- **隱私：** 持有短效連結的人即可存取媒體。只輸出摘要，不要記錄完整連結或 token。
+
 ### 結果、錯誤與排錯
 
 部署後用 owner-controlled 內容呼叫 `extract_media`，實際開啟預覽與下載，並確認 `POST /api/extractions` 仍回相對網址。結果不含媒體本體、上游網址、標頭或擷取器原始輸出；不新增 public origin、media URL 或 token 日誌。

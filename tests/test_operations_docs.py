@@ -1,9 +1,19 @@
 """Documentation contract tests for the Traditional Chinese operations guide."""
 
+import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
+
+from sns_media_list.api.limits import RequestLimiter
+from sns_media_list.config import Settings
+from sns_media_list.mcp.tools import execute_tool
+from sns_media_list.services.extraction_coordinator import ExtractionCoordinator
+from sns_media_list.url_validation import ValidatedExtractionTarget
+from tests.mcp_helpers import X_URL, FakeExtractor, make_service
 
 PROJECT_ROOT = Path(__file__).parents[1]
 
@@ -644,3 +654,98 @@ def test_operations_guide_documents_gallery_upgrade_validation() -> None:
     ):
         source = (PROJECT_ROOT / "scripts" / script).read_text(encoding="utf-8")
         assert all(f'"{option}"' in source for option in options)
+
+
+def load_client_example() -> tuple[dict[str, Any], dict[str, Any]]:
+    """取出操作指南的 Client 範例程式與合成結果，確保文件內容可直接執行。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("### Client 端解讀結果")[2].partition("\n### ")[0]
+    code = re.search(r"```python\n(.*?)```", section, re.DOTALL)
+    sample = re.search(r"```json\n(.*?)```", section, re.DOTALL)
+    assert code is not None and sample is not None
+    namespace: dict[str, Any] = {}
+    exec(compile(code.group(1), "OPERATIONS.md", "exec"), namespace)
+    return namespace, json.loads(sample.group(1))
+
+
+def tool_result(payload: dict[str, Any], *, is_error: bool = False) -> SimpleNamespace:
+    """建立與 SDK 結果相同介面的最小物件。"""
+    text = json.dumps(payload, ensure_ascii=False)
+    return SimpleNamespace(is_error=is_error, content=[SimpleNamespace(text=text)])
+
+
+def test_client_example_summarizes_mixed_media_without_links() -> None:
+    """混合媒體範例得到圖片一、影片一、可下載二、不可用一，保留原序且不含連結。"""
+    namespace, sample = load_client_example()
+    summary = namespace["summarize"](tool_result(sample))
+    assert summary == {
+        "image": 1,
+        "video": 1,
+        "downloadable": 2,
+        "unavailable": 1,
+        "without_preview": 2,
+        "order": ["image", "video"],
+    }
+    assert "/api/media/" not in json.dumps(summary)
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    assert json.dumps(summary) in guide
+    error = tool_result({"code": "extraction_limit_exceeded", "message": "x"}, is_error=True)
+    assert namespace["summarize"](error) == {"error": "extraction_limit_exceeded"}
+
+
+def test_client_example_resolves_only_trusted_links() -> None:
+    """相對連結須明確提供服務入口，絕對連結原樣沿用，不從其他來源推導主機。"""
+    resolve = load_client_example()[0]["resolve_link"]
+    path = "/api/media/example/download"
+    assert resolve(path, "http://127.0.0.1:8000") == f"http://127.0.0.1:8000{path}"
+    assert resolve(path, "http://127.0.0.1:8000/") == f"http://127.0.0.1:8000{path}"
+    absolute = f"https://media.example.com{path}"
+    assert resolve(absolute, None) == absolute
+    assert resolve(None, "http://127.0.0.1:8000") is None
+    for link, origin in ((path, None), ("//evil.example/x", "http://127.0.0.1:8000")):
+        with pytest.raises(ValueError):
+            resolve(link, origin)
+
+
+@pytest.mark.parametrize("base", [None, "https://public.example"])
+async def test_client_example_reads_real_tool_results(base: str | None) -> None:
+    """文件範例可直接處理正式工具結果，X 動畫計為影片，不可用項目分列。"""
+
+    class MixedExtractor(FakeExtractor):
+        """在圖片與動畫之後附上一個無法直接下載的項目。"""
+
+        async def extract(self, target: ValidatedExtractionTarget) -> list[dict[str, object]]:
+            """將最後一項標為非漸進式，沿用正式正規化判定。"""
+            records = await super().extract(target)
+            records[-1]["progressive"] = False
+            return records
+
+    settings = Settings(public_base_url=base)
+    service, _ = make_service(
+        settings=settings,
+        extractor=MixedExtractor(media_types=("image", "animated_gif", "video"), preview=False),
+    )
+    limiter = RequestLimiter(max_extractions=1, max_downloads=1)
+    result = await execute_tool(
+        ExtractionCoordinator(service, limiter=limiter),
+        {"url": X_URL},
+        public_base_url=base,
+    )
+    namespace, _ = load_client_example()
+    summary = namespace["summarize"](result)
+    assert (summary["image"], summary["video"]) == (1, 1)
+    assert (summary["downloadable"], summary["unavailable"]) == (2, 1)
+    assert summary["order"] == ["image", "video"]
+    assert json.loads(result.content[0].text) == result.structured_content
+    link = result.structured_content["media"][0]["download_url"]
+    resolved = namespace["resolve_link"](link, "http://127.0.0.1:8000")
+    assert resolved.startswith(f"{base or 'http://127.0.0.1:8000'}/api/media/")
+
+
+def test_operations_client_section_covers_expiry_and_codes() -> None:
+    """說明失效後由使用者決定重新擷取、不假定期限，並建議依 code 分流。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("### Client 端解讀結果")[2].partition("\n### ")[0]
+    for text in ("404", "410", "重新擷取", "使用者決定", "依 `code`", "不代表下載失敗", "不要記錄"):
+        assert text in section, text
+    assert re.search(r"\d+\s*(?:秒|分鐘|小時)", section) is None
