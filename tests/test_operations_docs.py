@@ -153,6 +153,7 @@ def test_alpine_runtime_remediation_documents_exact_build_and_revalidation() -> 
     guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
     dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
     for pin in (
+        "pcre2=10.49-r0",
         "brotli-libs=1.2.1-r0",
         "krb5-libs=1.22.3-r0",
         "libexpat=2.10.0-r0",
@@ -165,6 +166,8 @@ def test_alpine_runtime_remediation_documents_exact_build_and_revalidation() -> 
         assert pin in dockerfile
     assert "FFmpeg `8.1.3-r0`" in guide
     assert "不得沿用修補前" in guide
+    section = guide.partition("### Alpine runtime 修補與版本核對")[2].partition("\n## ")[0]
+    assert "](#升級與-rollback)" in section
 
 
 def test_story_user_resolution_guidance_matches_production_command() -> None:
@@ -196,6 +199,43 @@ def test_graphql_static_host_guidance_covers_authenticated_posts() -> None:
     section = guide.partition("### Instagram GraphQL 靜態資源與 CONNECT proxy")[2]
     section = section.partition("\n## ")[0]
     for text in ("已登入", "貼文", "Reel", "匿名", "static.cdninstagram.com", "CONNECT 403"):
+        assert text in section, text
+
+
+def test_development_commands_use_locked_dev_environment() -> None:
+    """腳本指令一律鎖定依賴，避免全新環境缺少開發套件或意外改寫鎖檔。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    assert re.findall(r"uv run (?!--locked )[^\n`]*", guide) == []
+
+
+def test_original_view_policy_keeps_security_boundaries() -> None:
+    """檢視政策改為條列後，授權、格式、Range、資源與日誌限制都必須保留。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("## 原始媒體檢視政策")[2].partition("\n## ")[0]
+    for text in (
+        "不刷新 TTL",
+        "不連外",
+        "404",
+        "410",
+        "JPEG、PNG、GIF、WebP、MP4、WebM",
+        "512 bytes",
+        "signature",
+        "FFmpeg",
+        "128 ASCII bytes",
+        "416 view_range_not_satisfiable",
+        "bytes */N",
+        "502 upstream_media_invalid",
+        "nosniff",
+        "no-store",
+        "no-referrer",
+        "CSP",
+        "ETag",
+        "caller Range",
+        "不重試",
+        "429",
+        "--no-access-log",
+        "不記為",
+    ):
         assert text in section, text
 
 
@@ -280,8 +320,8 @@ def test_operations_guide_preserves_translated_safety_and_commands() -> None:
         "access_log off",
         "SNS_MEDIA_TRUSTED_PROXY_CIDRS",
         "deploy/nginx/sns-media-list.conf",
-        "uv run python scripts/container_smoke.py",
-        "uv run python scripts/check_nginx_config.py",
+        "uv run --locked --extra dev python scripts/container_smoke.py",
+        "uv run --locked --extra dev python scripts/check_nginx_config.py",
         "--instagram-image",
         "不會接受平台 Cookie 或 credentials",
         "不得記錄 token-bearing application path",
@@ -392,7 +432,7 @@ def test_operations_guide_documents_cookie_lifecycle_and_story_error_split() -> 
         "literal `[]`",
         "零 bytes",
         "成功退出",
-        "uv run python scripts/verify_gallery_contract.py",
+        "uv run --locked --extra dev python scripts/verify_gallery_contract.py",
         "CONNECT proxy",
         "raw stderr／stdout",
     ):
@@ -420,7 +460,7 @@ def test_operations_guide_documents_instagram_extractor_compatibility() -> None:
         "docker image inspect --format",
         "Cookie 檔案存在、同步、格式／權限檢查通過",
         "gallery-dl --version",
-        "`uv run python scripts/verify_gallery_contract.py`",
+        "`uv run --locked --extra dev python scripts/verify_gallery_contract.py`",
         "`pyproject.toml`",
         "`uv.lock`",
         "`Dockerfile`",
@@ -454,7 +494,7 @@ def test_operations_guide_documents_instagram_extractor_compatibility() -> None:
         assert required_text in upgrade
     assert "另一個 smoke image 通過不能代替 candidate 驗證" in upgrade
     for required_text in (
-        "uv run python scripts/security_gate.py --image",
+        "uv run --locked --extra dev python scripts/security_gate.py --image",
         "HIGH／CRITICAL",
         "vulnerability-exceptions.json",
         "每次專用 image tag",
@@ -571,6 +611,7 @@ def test_offline_failure_summary_example_reproduces_documented_output() -> None:
         "不隨輸入筆數增加",
         "不含換行",
         "服務已正規化的 `unknown`",
+        "`mcp_extraction_failed`",
     ):
         assert text in section, text
     command = re.search(r"```bash\n(printf .*?)\n```", section, re.DOTALL)
