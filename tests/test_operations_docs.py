@@ -748,4 +748,7 @@ def test_operations_client_section_covers_expiry_and_codes() -> None:
     section = guide.partition("### Client 端解讀結果")[2].partition("\n### ")[0]
     for text in ("404", "410", "重新擷取", "使用者決定", "依 `code`", "不代表下載失敗", "不要記錄"):
         assert text in section, text
+    limit = section.partition("`extraction_limit_exceeded`")[2].partition("。")[0]
+    assert "Story 清單" in limit and "單則連結" in limit
+    assert "單篇" in limit and "服務管理者" in limit
     assert re.search(r"\d+\s*(?:秒|分鐘|小時)", section) is None

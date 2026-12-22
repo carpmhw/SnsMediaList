@@ -381,7 +381,10 @@ def resolve_link(link, service_origin):
 - **空預覽：** `preview_url` 為 null 或 `/placeholder.svg` 只表示沒有縮圖，不代表下載失敗。
 - **相對連結：** 服務入口由使用者或管理者提供，例如 `http://127.0.0.1:8000`；不要從回應標頭或貼文網址推導，也不要接在 `/mcp` 之後。已設定 `SNS_MEDIA_PUBLIC_BASE_URL` 時，直接使用回傳的絕對連結。私有服務不需要為此公開。
 - **連結失效：** 媒體連結回 404 或 410 時已無法使用，也不會自動更新。告知使用者，由使用者決定是否重新擷取；結果沒有期限欄位，不要猜測剩餘時間。
-- **錯誤：** 依 `code` 分流，不比對 `message` 文案。`extraction_limit_exceeded` 若來自帳號 Story 清單，改用單則連結；`platform_authentication_failed` 與 `story_auth_required` 請服務管理者處理；`local_rate_limited`、`upstream_rate_limited` 稍候再由使用者重試。完整說明見 [README 常見錯誤](README.md#常見錯誤)。
+- **錯誤：** 依 `code` 分流，不比對 `message` 文案。完整說明見 [README 常見錯誤](README.md#常見錯誤)。
+  - `extraction_limit_exceeded`：帳號 Story 清單超量時，請改用單則連結；單篇貼文或狀態超量時，請聯絡服務管理者確認上限。
+  - `platform_authentication_failed`、`story_auth_required`：請服務管理者核對平台登入設定。
+  - `local_rate_limited`、`upstream_rate_limited`：稍候再由使用者重試。
 - **隱私：** 持有短效連結的人即可存取媒體。只輸出摘要，不要記錄完整連結或 token。
 
 ### 結果、錯誤與排錯

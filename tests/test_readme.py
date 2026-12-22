@@ -174,6 +174,28 @@ def test_readme_documents_explicit_mcp_activation_and_media_origins() -> None:
     assert "SNS_MEDIA_MCP_ENABLED=true docker compose" not in section
 
 
+def test_readme_covers_mcp_codes_with_rest_statuses() -> None:
+    """避免 MCP 新增公開碼後，常見錯誤表漏列或誤用 HTTP 狀態。"""
+    from sns_media_list.errors import ERROR_STATUS
+    from sns_media_list.mcp.tools import _PUBLIC_MESSAGES
+
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.partition("## 常見錯誤")[2].partition("\n## ")[0]
+    rows = dict(re.findall(r"^\| `(\w+)` \| (\d+) \|", section, re.MULTILINE))
+    assert not (_PUBLIC_MESSAGES.keys() - rows.keys())
+    for code in _PUBLIC_MESSAGES:
+        assert rows[code] == str(ERROR_STATUS[code])
+    assert "REST HTTP" in section and "MCP" in section and "isError" in section
+
+
+def test_readme_limit_guidance_distinguishes_posts_from_stories() -> None:
+    """單篇超量時應指引聯絡管理者，避免誤導使用者改貼 Story。"""
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    row = readme.partition("| `extraction_limit_exceeded` |")[2].partition("\n")[0]
+    assert "Story 清單" in row and "單則連結" in row
+    assert "單篇" in row and "服務管理者" in row
+
+
 def test_readme_error_guidance_matches_web_messages() -> None:
     """README 的分析錯誤指引與網頁固定訊息一致，並說明手動重試。"""
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")

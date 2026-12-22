@@ -227,19 +227,24 @@ OPERATIONS.md         部署、設定、診斷與驗證指南
 
 ## 常見錯誤
 
-| Code | HTTP | 說明 |
+下表的 HTTP 狀態碼適用於 REST API。MCP 的 `extract_media` 執行失敗時，請檢查 `isError=true`，再依文字 JSON 中的 `code` 處理。`token_not_found` 和 `token_expired` 是開啟媒體連結時的錯誤。
+
+| Code | REST HTTP | 說明 |
 | --- | ---: | --- |
+| `invalid_request` | 422 | 擷取參數無效；請只提供 `url` 欄位，值為長度 1–2048 的字串 |
+| `invalid_url` | 400 | 網址格式無效；請確認已貼上完整的 HTTPS 網址 |
 | `unsupported_url` | 400 | URL host、scheme 或媒體 path 不受支援 |
 | `post_unavailable` | 404 | 貼文不存在、需要登入，或匿名 extractor 無法讀取 |
 | `story_auth_required` | 403 | 未配置 Instagram Cookie，或匿名 Story 擷取需要登入驗證；請聯絡服務管理者 |
 | `story_unavailable` | 404 | 精確 Story 或帳號清單目前無可取得的內容；不細分或推斷已過期、刪除或不可見 |
 | `no_media` | 422 | 內容中沒有可下載的媒體 |
-| `extraction_limit_exceeded` | 422 | Story 清單超過上限，不截取部分結果；請改貼單則連結 |
+| `extraction_limit_exceeded` | 422 | 媒體數量超過上限，整次擷取失敗。帳號 Story 清單請改貼單則連結；單篇貼文或狀態請聯絡服務管理者確認上限 |
 | `local_rate_limited` | 429 | 本服務的分析請求額度或同時處理數已達上限；請稍候（可依 `Retry-After`）再手動重試 |
 | `upstream_rate_limited` | 429 | 來源平台暫時限制請求；請過幾分鐘再重試，連續重試可能延長限制 |
 | `platform_authentication_failed` | 503 | 平台 session／驗證要求無法使用；請服務管理者核對平台登入設定，不代表已確認 Cookie 過期 |
 | `capacity_exceeded` | 503 | 暫存結果容量已滿；請等先前分析的連結到期釋放後再重新分析 |
 | `extraction_failed` | 502 | 其他擷取失敗；configured Story 僅有 HTTP 401/403 時保守歸類 |
+| `unsafe_destination` | 502 | 來源連線未通過安全檢查；請聯絡服務管理者 |
 | `extraction_timeout` | 504 | 擷取超過既有期限，請稍後再試 |
 | `token_not_found`／`token_expired` | 404／410 | 連結不存在、已過期或服務已重啟，請重新分析 |
 
