@@ -156,7 +156,7 @@ Extractor 診斷變更另驗證 `tests/unit/test_errors.py`、`tests/unit/test_l
 
 - **容器驗證：** 保留獨立 Compose project、動態連接埠與專用映像標籤，不替換現有服務。測試映像通過不能代替候選映像驗證。
 - **相依套件或映像升級：** 保留精確 pin、映像 digest 與授權聲明。依[升級與 rollback](OPERATIONS.md#升級與-rollback)對候選映像執行 `uv run --locked --extra dev python scripts/security_gate.py --image <candidate-image>`。
-- **gallery-dl：** 同步 `pyproject.toml`、`uv lock` 產生的 `uv.lock`、`LICENSES/gallery-dl.txt` 的版本與 release 連結。依官方 release notes 核對 Story／Post／Reel 相容性，維運說明不寫死版本，再執行 `verify_gallery_contract.py`。
+- **gallery-dl：** 同步 `pyproject.toml`、`uv lock` 產生的 `uv.lock`、`LICENSES/gallery-dl.txt` 的版本與 release 連結。依官方 release notes 核對 Story／Post／Reel 相容性，維運說明不寫死版本，先依 `OPERATIONS.md`「gallery-dl 新版檢查與雙版本對照」執行 `compare_gallery_versions`，升級後再執行 `verify_gallery_contract.py`。
 - **Dockerfile APK 修補：** 同步 `OPERATIONS.md`「Alpine runtime 修補與版本核對」、`tests/container/test_container.py` 與 `tests/test_operations_docs.py` 的 pin 清單。
 - **真實平台：** 依 `OPERATIONS.md` 人工驗收；短效的精確 Story 為選用案例，不作為 CI 或發佈門檻。
 

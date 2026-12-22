@@ -36,7 +36,8 @@ jobs:
           uv run --locked --extra dev pytest -q \
             tests/unit tests/api tests/integration \
             tests/test_readme.py tests/test_operations_docs.py \
-            tests/test_mcp_smoke.py tests/test_manual_smoke.py
+            tests/test_mcp_smoke.py tests/test_manual_smoke.py \
+            tests/test_gallery_release_check.py tests/test_gallery_version_compare.py
 
       - name: Check Ruff lint
         run: uv run --locked --extra dev ruff check .

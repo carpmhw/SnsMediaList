@@ -607,3 +607,30 @@ def test_media_benchmark_comparison_documents_retest_and_limits() -> None:
         "100 ms",
     ):
         assert text in section, text
+
+
+def test_operations_guide_documents_gallery_upgrade_validation() -> None:
+    """升級說明涵蓋查詢、對照、候選映像與回退，且所列指令與工具實際介面一致。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("### gallery-dl 新版檢查與雙版本對照")[2].partition("\n### ")[0]
+    for required_text in (
+        "scripts/check_gallery_release.py",
+        "--index-file",
+        "無法確認",
+        "scripts.compare_gallery_versions",
+        "--candidate",
+        "release notes",
+        "LICENSES/gallery-dl.txt",
+        "image ID",
+        "scripts/security_gate.py --image",
+        "回退",
+        "不可部署",
+    ):
+        assert required_text in section
+    for script, options in (
+        ("check_gallery_release.py", ("--index-file",)),
+        ("compare_gallery_versions.py", ("--candidate", "--output")),
+        ("security_gate.py", ("--image",)),
+    ):
+        source = (PROJECT_ROOT / "scripts" / script).read_text(encoding="utf-8")
+        assert all(f'"{option}"' in source for option in options)

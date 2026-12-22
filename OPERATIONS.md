@@ -718,6 +718,46 @@ Cookie 檔案存在、同步、格式／權限檢查通過、瀏覽器可見或�
 
 替換映像同樣適用[重啟的影響](#既有部署與停止)。部署紀錄保存 source、image ID／digest、gate 結果與 rollback reference，不把單次版本紀錄寫入通用指南。
 
+### gallery-dl 新版檢查與雙版本對照
+
+新版通知、離線對照與部署分成三段，各自需要人工決定；前兩段都不會改動 pin、鎖檔、映像或執行中的服務。
+
+**1. 查詢新版。** `gallery-dl release check` 工作流程每週一及手動觸發時查詢 PyPI，把目前版本、適用 Python 3.12 且未撤回的最高穩定版與官方連結寫入 Actions 摘要。它只有讀取權限，不安裝候選，也不建立議題；GitHub 只在預設分支執行排程。本機可執行同一檢查，或用已下載的 PyPI simple JSON 離線核對：
+
+```bash
+uv run --locked --extra dev python scripts/check_gallery_release.py
+uv run --locked --extra dev python scripts/check_gallery_release.py --index-file '<index.json>'
+```
+
+退出碼 `0` 表示已完成比對（不論有無新版），`2` 表示逾時、連線失敗或格式無效。看到「無法確認」時應重試或直接查看官方頁面，不能當成已是最新版。摘要若提示目前版本不在適用清單，先確認是否已被上游撤回。
+
+**2. 離線對照。** 先閱讀目前版本與候選之間每一版的官方 release notes，留意 Instagram Post／Reel／Story、X 與授權變更，再指定精確穩定版本：
+
+```bash
+uv run --locked --extra dev python -m scripts.compare_gallery_versions \
+  --candidate '<version>' --output "${TMPDIR:-/tmp}/gallery-compare.json"
+```
+
+工具從 `HEAD` 匯出兩份暫存副本並各建 uv 環境，只在候選副本更新 pin、鎖檔與授權版本，結束後刪除；未提交的變更不列入比較。需要能連線 PyPI 下載套件，測試本身不連線平台、不讀 Cookie。兩端各執行 `verify_gallery_contract.py`、API 與診斷測試，再比較合成案例的平台、數量、順序、尺寸、檔名、選用來源及公開錯誤碼。
+
+| 退出碼 | 意義 | 處理 |
+| --- | --- | --- |
+| `0` | 離線結果相符 | 繼續第 3 段；仍不可直接部署 |
+| `1` | 有新回歸或語意差異 | 逐項判讀欄位差異；即使看似改善（例如新增影片長度）也須確認前端與契約可接受 |
+| `2` | 證據不足或無法比較 | 處理既有失敗、未執行項目、版本不符或無關依賴漂移後重跑 |
+
+- 候選呼叫了合成案例未準備的端點時，該案例列為「未執行」。先核對上游端點變更，再更新 `scripts/gallery_case_probe.py`，不可略過。
+- 真實套件案例只替換 HTTP 回應；靜態 fixture 只驗證本專案正規化。X 登入後的交易識別碼由平台網頁腳本推導，不在涵蓋範圍，也無法證明真實平台可用。
+- 報告只含檢查名稱與正規化欄位，來源網址以雜湊表示。工具沒有候選映像的證據，因此部署結論固定為「不可部署」。
+
+**3. 升級與候選映像。** 取得升級授權後才修改工作區，並完成下列清單：
+
+- [ ] 同步 `pyproject.toml`、`uv lock` 產生的 `uv.lock`、`LICENSES/gallery-dl.txt` 的版本與 release 連結；確認授權條款未變。
+- [ ] 以唯一 tag 建置候選映像，記錄 image ID；在該映像核對 `gallery-dl --version`、`/healthz` 與執行限制。
+- [ ] 對同一 image ID 執行 `uv run --locked --extra dev python scripts/security_gate.py --image '<candidate-image>'`，退出碼須為 `0`。
+- [ ] 視需要由擁有者以自有內容執行[人工 smoke 驗證](#人工-smoke-驗證)。
+- [ ] 記錄回退點：先前的 pin、`uv.lock`、授權檔與已驗證映像的 image ID／digest。回退時四者一併還原，並依上節步驟 4 重新啟動。
+
 ### Alpine runtime 修補與版本核對
 
 Dockerfile 固定 Python 基底映像 digest、Alpine 3.24、FFmpeg `8.1.3-r0`、PCRE2 及以下 APK 版本：
