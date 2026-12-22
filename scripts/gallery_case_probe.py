@@ -13,6 +13,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import shlex
 import sys
 import tempfile
@@ -81,6 +82,19 @@ CASES: dict[str, Case] = {
     "x-protected": Case(TWEET_URL, "post_unavailable", (), False, "Protected"),
     "x-unavailable": Case(TWEET_URL, "extraction_failed", (), False, "Suspended"),
 }
+# 已準備的請求：平台、方法、主機、完整路徑與 GraphQL 操作都須相符；只有媒體 ID 與 X 查詢 ID 可變。
+# 套件改用其他端點時列為未執行，由人工核對後再補，不以相似路徑猜測。
+ROUTES: tuple[tuple[str, str, str, str, str, str], ...] = (
+    ("instagram", "GET", "www.instagram.com", rf"/(?:{re.escape(USER)}/)?", "", "page"),
+    ("instagram", "GET", "static.cdninstagram.com", r"/rsrc\.php/synthetic\.js", "", "script"),
+    ("instagram", "GET", "www.instagram.com", r"/api/v1/media/[0-9]+/info/", "", "media"),
+    ("instagram", "POST", "www.instagram.com", r"/api/graphql", GRAPHQL_NAMES[0], "shortcode"),
+    ("instagram", "POST", "www.instagram.com", r"/api/graphql", GRAPHQL_NAMES[1], "profile"),
+    ("instagram", "POST", "www.instagram.com", r"/graphql/query", GRAPHQL_NAMES[2], "reels"),
+    ("x", "POST", "api.x.com", r"/1\.1/guest/activate\.json", "", "guest"),
+    ("x", "GET", "x.com", r"/i/api/graphql/[\w-]+/TweetResultByRestId", "", "tweet"),
+    ("x", "GET", "x.com", r"/i/api/graphql/[\w-]+/TweetDetail", "", "detail"),
+)
 FIXTURE_EXPECTATIONS: dict[str, int | str] = {
     "instagram-adaptive-only": "no_media",
     "instagram-carousel": 3,
@@ -112,17 +126,34 @@ def instagram_item(kind: str, index: int) -> dict[str, Any]:
     return item
 
 
-def instagram_body(case: Case, url: str, operation: str) -> str | None:
-    """回傳 Instagram 頁面、REST 或 GraphQL 合成內容；兩種單篇端點給相同語意。"""
+def match_request(case: Case, method: str, url: str, data: Any) -> str | None:
+    """回傳已準備端點的名稱；任何一項不符即為 None。"""
     parts = urlsplit(url)
+    platform = "x" if urlsplit(case.url).netloc == "x.com" else "instagram"
+    operation = data.get("fb_api_req_friendly_name", "") if isinstance(data, dict) else ""
+    if parts.scheme != "https":
+        return None
+    for expected_platform, expected_method, host, path, expected_operation, name in ROUTES:
+        if (platform, method, parts.netloc, operation) == (
+            expected_platform,
+            expected_method,
+            host,
+            expected_operation,
+        ) and re.fullmatch(path, parts.path):
+            return name
+    return None
+
+
+def instagram_body(case: Case, endpoint: str) -> str:
+    """回傳 Instagram 頁面、REST 或 GraphQL 合成內容；兩種單篇端點給相同語意。"""
     user = {"id": "12345", "pk": "12345", "username": USER, "full_name": "Example"}
     items = [instagram_item(kind, index) for index, kind in enumerate(case.media)]
-    if parts.hostname == "static.cdninstagram.com":
+    if endpoint == "script":
         return "\n".join(
             f'__d("{name}_instagramRelayOperation",[],(function(a){{a.exports="1"}}),null);'
             for name in GRAPHQL_NAMES
         )
-    if parts.path.startswith("/api/v1/media/") or operation == GRAPHQL_NAMES[0]:
+    if endpoint in ("media", "shortcode"):
         post: dict[str, Any] = {
             "pk": "3000000000000000009",
             "code": case.url.rstrip("/").rsplit("/", 1)[-1],
@@ -134,14 +165,14 @@ def instagram_body(case: Case, url: str, operation: str) -> str | None:
             post["carousel_media"] = items
         else:
             post = {**items[0], **post}
-        if operation:
+        if endpoint == "shortcode":
             return json.dumps(
                 {"data": {"xdt_api__v1__media__shortcode__web_info": {"items": [post]}}}
             )
         return json.dumps({"items": [post], "more_available": False})
-    if operation == GRAPHQL_NAMES[1]:
+    if endpoint == "profile":
         return json.dumps({"data": {"user": user}})
-    if operation == GRAPHQL_NAMES[2]:
+    if endpoint == "reels":
         reel = {
             "id": "12345",
             "user": user,
@@ -151,14 +182,12 @@ def instagram_body(case: Case, url: str, operation: str) -> str | None:
         }
         connection = {"edges": [{"node": reel}], "page_info": {"has_next_page": False}}
         return json.dumps({"data": {"xdt_api__v1__feed__reels_media__connection": connection}})
-    if parts.path in ("/", f"/{USER}/"):
-        profile = f'"profile_id":"12345","params":{{"username":"{USER}"}}'
-        return (
-            '<link href="https://static.cdninstagram.com/rsrc.php/synthetic.js">'
-            '<script type="application/json" id="__eqmc">{"l":"lsd","f":"dtsg"}</script>'
-            + ("" if case.failure == "user-missing" else profile)
-        )
-    return None
+    profile = f'"profile_id":"12345","params":{{"username":"{USER}"}}'
+    return (
+        '<link href="https://static.cdninstagram.com/rsrc.php/synthetic.js">'
+        '<script type="application/json" id="__eqmc">{"l":"lsd","f":"dtsg"}</script>'
+        + ("" if case.failure == "user-missing" else profile)
+    )
 
 
 def tweet_result(case: Case) -> dict[str, Any]:
@@ -222,21 +251,47 @@ def tweet_result(case: Case) -> dict[str, Any]:
     }
 
 
-def x_body(case: Case, url: str) -> str | None:
+def x_body(case: Case, endpoint: str) -> str:
     """回傳 X 訪客 token、單則與登入後對話端點的合成內容。"""
-    path = urlsplit(url).path
-    if path.endswith("/guest/activate.json"):
+    if endpoint == "guest":
         return json.dumps({"guest_token": "1"})
-    if path.endswith("/TweetResultByRestId"):
+    if endpoint == "tweet":
         return json.dumps({"data": {"tweet_result_by_rest_id": {"result": tweet_result(case)}}})
-    if path.endswith("/TweetDetail"):
-        content = {"itemContent": {"tweet_results": {"result": tweet_result(case)}}}
-        entry = {"entryId": f"tweet-{TWEET_ID}", "content": content}
-        instructions = [{"type": "TimelineAddEntries", "entries": [entry]}]
-        return json.dumps(
-            {"data": {"threaded_conversation_with_injections_v2": {"instructions": instructions}}}
-        )
-    return None
+    content = {"itemContent": {"tweet_results": {"result": tweet_result(case)}}}
+    entry = {"entryId": f"tweet-{TWEET_ID}", "content": content}
+    instructions = [{"type": "TimelineAddEntries", "entries": [entry]}]
+    return json.dumps(
+        {"data": {"threaded_conversation_with_injections_v2": {"instructions": instructions}}}
+    )
+
+
+def offline_response(
+    case: Case, marker: Path, method: str, url: str, data: Any
+) -> requests.Response:
+    """先匹配請求再給合成回應；未準備的請求留下標記並視同連線失敗，登入與 429 模擬也不例外。"""
+    endpoint = match_request(case, method, url, data)
+    if endpoint is None:
+        marker.touch()
+        raise requests.exceptions.ConnectionError("synthetic endpoint not prepared")
+    response = requests.Response()
+    response.url = url
+    response.status_code = 200
+    response.reason = "OK"
+    response.encoding = "utf-8"
+    if case.failure == "429":
+        response.status_code, response.reason, body = 429, "Too Many Requests", ""
+    elif case.failure == "login":
+        previous = requests.Response()
+        previous.status_code = 302
+        response.history = [previous]
+        response.url = "https://www.instagram.com/accounts/login/"
+        body = ""
+    elif endpoint in ("guest", "tweet", "detail"):
+        body = x_body(case, endpoint)
+    else:
+        body = instagram_body(case, endpoint)
+    response._content = body.encode()
+    return response
 
 
 def run_offline_cli(name: str, marker: str) -> NoReturn:
@@ -252,31 +307,8 @@ def run_offline_cli(name: str, marker: str) -> NoReturn:
     def respond(
         _session: requests.Session, method: str, url: str, **kwargs: Any
     ) -> requests.Response:
-        """回應已知端點；其餘寫入標記並視同連線失敗。"""
-        response = requests.Response()
-        response.url = url
-        response.status_code = 200
-        response.reason = "OK"
-        response.encoding = "utf-8"
-        if (urlsplit(url).hostname or "").endswith("instagram.com"):
-            data = kwargs.get("data")
-            operation = data.get("fb_api_req_friendly_name", "") if isinstance(data, dict) else ""
-            body = instagram_body(case, url, operation)
-            if case.failure == "429":
-                response.status_code, response.reason, body = 429, "Too Many Requests", ""
-            elif case.failure == "login":
-                previous = requests.Response()
-                previous.status_code = 302
-                response.history = [previous]
-                response.url = "https://www.instagram.com/accounts/login/"
-                body = ""
-        else:
-            body = x_body(case, url)
-        if body is None:
-            Path(marker).touch()
-            raise requests.exceptions.ConnectionError("synthetic endpoint not prepared")
-        response._content = body.encode()
-        return response
+        """將套件的 HTTP 呼叫導向合成回應。"""
+        return offline_response(case, Path(marker), method, url, kwargs.get("data"))
 
     requests.Session.request = respond  # type: ignore[method-assign, assignment]
     time.sleep = lambda _seconds: None

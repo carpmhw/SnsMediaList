@@ -602,6 +602,9 @@ def test_media_benchmark_comparison_documents_retest_and_limits() -> None:
         "+30.0%",
         "只列絕對差",
         "同一主機重跑",
+        "預熱 1 輪、樣本 5 筆",
+        "不要補填數值",
+        "不要求其餘四案",
         "不會自動修改正式併發",
         "10 ms",
         "100 ms",
@@ -625,6 +628,13 @@ def test_operations_guide_documents_gallery_upgrade_validation() -> None:
         "scripts/security_gate.py --image",
         "回退",
         "不可部署",
+        "ABI 與平台標籤",
+        "須先提交才會生效",
+        "未執行",
+        "改善仍須審閱",
+        '"decision": "incompatible"',
+        "退出碼",
+        "不要貼到議題",
     ):
         assert required_text in section
     for script, options in (

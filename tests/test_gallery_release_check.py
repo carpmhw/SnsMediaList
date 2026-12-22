@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from packaging.tags import platform_tags
 
 from scripts import check_gallery_release as release
 
@@ -64,6 +65,67 @@ def test_selects_latest_applicable_stable_version(
     result = release.select_release(index(*files), "1.32.20")
     assert (str(result.newer) if result.newer else None) == expected
     assert result.current_available
+
+
+def wheel(version: str, tags: str, *, name: str = "gallery_dl") -> dict[str, Any]:
+    """建立指定名稱與標籤的 wheel 項目，不附 Python 條件。"""
+    return {"filename": f"{name}-{version}-{tags}.whl", "requires-python": None, "yanked": False}
+
+
+def source(version: str, *, name: str = "gallery_dl") -> dict[str, Any]:
+    """建立不附 Python 條件的來源發行檔項目。"""
+    return {"filename": f"{name}-{version}.tar.gz", "requires-python": None, "yanked": False}
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ([wheel("9.0", "py3-none-any", name="other")], None),
+        ([source("9.0", name="gallery_dl_extra")], None),
+        ([wheel("9.0", "cp313-cp313-any")], None),
+        ([wheel("9.0", "cp312-cp311-any")], None),
+        ([wheel("9.0", "cp312-cp312-win_arm64")], None),
+        ([wheel("9.0", "py2-none-any")], None),
+        ([wheel("9.0", "py2.py3-none-any")], "9.0"),
+        ([wheel("9.0", f"cp312-cp312-{next(iter(platform_tags()))}")], "9.0"),
+        ([wheel("9.0", "cp313-cp313-any"), wheel("9.0", "py3-none-any")], "9.0"),
+        ([wheel("9.0", "cp313-cp313-any"), source("9.0")], "9.0"),
+        ([wheel("9.0", "cp313-cp313-any"), {**source("9.0"), "yanked": True}], None),
+        ([wheel("9.0", "cp313-cp313-any"), source("1.32.21")], "1.32.21"),
+        ([source("9.0", name="Gallery.DL")], "9.0"),
+    ],
+    ids=[
+        "other-wheel",
+        "other-sdist",
+        "cp313-only",
+        "abi",
+        "platform",
+        "py2",
+        "universal",
+        "native",
+        "mixed-wheels",
+        "mixed-sdist",
+        "mixed-yanked",
+        "fallback",
+        "normalized-name",
+    ],
+)
+def test_files_must_match_package_and_target(
+    files: list[dict[str, Any]], expected: str | None
+) -> None:
+    """逐檔核對套件名稱與 wheel 標籤；同版只要有一個適用檔案即可參與排序。"""
+    result = release.select_release(index(entry("1.32.20"), *files), "1.32.20")
+    assert (str(result.newer) if result.newer else None) == expected
+
+
+def test_no_applicable_file_exits_unconfirmed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """只有不適用的檔案時回傳 2，不宣稱已是最新版。"""
+    payload = index(wheel("9.0", "cp313-cp313-any"), source("9.0", name="other"))
+    code, out = run_offline(tmp_path, json.dumps(payload), capsys)
+    assert code == 2
+    assert "無法確認" in out and "9.0" not in out and "沒有較新" not in out
 
 
 def test_unparseable_legacy_filename_is_ignored() -> None:

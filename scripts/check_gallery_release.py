@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.tags import Tag, compatible_tags, cpython_tags
 from packaging.utils import (
     InvalidSdistFilename,
     InvalidWheelFilename,
@@ -34,6 +35,7 @@ MAX_INDEX_BYTES = 5_000_000
 TIMEOUT_SECONDS = 20
 # 專案與映像固定使用 Python 3.12；以最低修訂版判斷，避免高估相容範圍。
 TARGET_PYTHON = "3.12.0"
+PACKAGE = "gallery-dl"
 
 
 class ReleaseCheckError(Exception):
@@ -83,17 +85,31 @@ def parse_index(body: bytes) -> Any:
         raise ReleaseCheckError("版本來源不是有效的 JSON") from error
 
 
-def select_release(index: Any, current: str) -> ReleaseCheck:
-    """從索引選出適用 Python 3.12、未撤回的最高穩定版，並與目前 pin 比較。
+def target_tags() -> frozenset[Tag]:
+    """列出 CPython 3.12 在執行檢查的平台上可安裝的 wheel 標籤。
 
-    個別檔名不合規（上游早期發行）只略過該檔；欄位結構錯誤則整體視為無法確認。
-    只要某版仍有一個可用檔案就視為可取得，與安裝工具的行為一致。
+    直譯器與 ABI 固定為 3.12，不受執行本工具的 Python 版本影響；平台則取自本機，不代表部署映像。
+    """
+    return frozenset(
+        (
+            *cpython_tags(python_version=(3, 12), abis=["cp312"]),
+            *compatible_tags(python_version=(3, 12), interpreter="cp312"),
+        )
+    )
+
+
+def select_release(index: Any, current: str) -> ReleaseCheck:
+    """從索引逐檔篩選，選出適用 Python 3.12、未撤回的最高穩定版，並與目前 pin 比較。
+
+    檔名不合規（上游早期發行）、屬於其他套件或 wheel 標籤不符時只略過該檔；欄位結構錯誤則整體
+    視為無法確認。同版只要仍有一個適用檔案就視為可取得，與安裝工具的行為一致。
     """
     if not isinstance(index, dict) or index.get("name") != "gallery-dl":
         raise ReleaseCheckError("版本來源格式無效")
     files = index.get("files")
     if not isinstance(files, list):
         raise ReleaseCheckError("版本來源格式無效")
+    supported_tags = target_tags()
     versions: set[Version] = set()
     for item in files:
         if (
@@ -106,15 +122,19 @@ def select_release(index: Any, current: str) -> ReleaseCheck:
         filename = item["filename"]
         try:
             if filename.endswith(".whl"):
-                version = parse_wheel_filename(filename)[1]
+                name, version, _build, tags = parse_wheel_filename(filename)
+                installable = not tags.isdisjoint(supported_tags)
             else:
-                version = parse_sdist_filename(filename)[1]
+                name, version = parse_sdist_filename(filename)
+                installable = True
         except (InvalidWheelFilename, InvalidSdistFilename):
             continue
         try:
             supported = SpecifierSet(item.get("requires-python") or "").contains(TARGET_PYTHON)
         except InvalidSpecifier as error:
             raise ReleaseCheckError("版本來源格式無效") from error
+        if name != PACKAGE or not installable:
+            continue
         if supported and item["yanked"] is False and not version.is_prerelease:
             versions.add(version)
     if not versions:

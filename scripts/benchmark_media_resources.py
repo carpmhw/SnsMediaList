@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import platform
 import signal
@@ -37,6 +38,22 @@ REGRESSION_THRESHOLD = 20.0
 ENV_KEYS = ("os", "kernel", "machine", "python", "cpu_count", "host_id", "chromium", "playwright")
 VIEWPORT = {"width": 1280, "height": 900}
 PAGE_TIMEOUT_MS = 120_000
+# 可比較報告必須採用的取樣設定；以其他次數試跑的報告只供除錯，不可比較。
+SAMPLING = {"rss_interval_ms": int(RSS_INTERVAL_SECONDS * 1000), "warmup": 1, "samples": 5}
+COMMON_METRICS = ("cpu_ms", "peak_rss_bytes")
+CASE_METRICS = {
+    "first_preview": ("first_preview_ms", "all_previews_ms"),
+    "story_list": ("first_preview_ms", "all_previews_ms"),
+    "group_switch": ("first_preview_ms", "all_previews_ms", "group_switch_ms"),
+    "video_stream": ("stream_ms",),
+    "analyze_clear": (
+        "analyze_clear_ms",
+        "post_clear_rss_max_bytes",
+        "unreleased_requests",
+        "unreleased_leases",
+    ),
+}
+ROUND_KEYS = ("rss_bytes", "unreleased_requests", "unreleased_leases")
 
 
 @dataclass(frozen=True)
@@ -544,7 +561,7 @@ def run(names: list[str], output: Path, *, samples: int, warmup: int) -> None:
         "revision": revision(),
         "environment": environment(versions.pop()),
         "sampling": {
-            "rss_interval_ms": int(RSS_INTERVAL_SECONDS * 1000),
+            **SAMPLING,
             "warmup": warmup,
             "samples": samples,
         },
@@ -560,59 +577,116 @@ def number(value: float) -> str:
     return f"{value:,.0f}" if abs(value) >= 10_000 else f"{value:g}"
 
 
-def compare(baseline: dict[str, Any], candidate: dict[str, Any]) -> tuple[list[str], int]:
+def is_measurement(value: Any) -> bool:
+    """有限且非負的數值才算有效量測；布林值與字串不算。"""
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def report_issues(report: Any) -> list[str]:
+    """檢查整份報告的比較前提；雙方共同缺少的欄位也要列出，因此逐份檢查而非互相比對。"""
+    if not isinstance(report, dict) or report.get("schema") != SCHEMA:
+        return ["報告格式無效"]
+    issues = []
+    environment = report.get("environment")
+    fields = environment if isinstance(environment, dict) else {}
+    missing = [key for key in ENV_KEYS if fields.get(key) in (None, "")]
+    if missing:
+        issues.append(f"缺少環境欄位：{'、'.join(missing)}")
+    if report.get("sampling") != SAMPLING:
+        issues.append(f"取樣設定須為預熱 {SAMPLING['warmup']}、樣本 {SAMPLING['samples']}")
+    if not isinstance(report.get("cases"), dict) or not report["cases"]:
+        issues.append("缺少案例")
+    return issues
+
+
+def case_issue(name: str, case: Any) -> str | None:
+    """檢查單一案例的負載、樣本數與專屬量測；回傳第一個使整案無法比較的原因。
+
+    指標缺值不在此判斷，由 compare 逐項排除，讓同案其他指標仍可比較。
+    """
+    workload = WORKLOADS.get(name)
+    if workload is None:
+        return "未知案例"
+    if not isinstance(case, dict) or not isinstance(case.get("parameters"), dict):
+        return "案例格式無效"
+    expected = workload.parameters()
+    actual = case["parameters"]
+    params = sorted(
+        key for key in {*expected, *actual} if key not in actual or expected.get(key) != actual[key]
+    )
+    if params:
+        return f"負載不符：{'、'.join(params)}"
+    samples = case.get("samples")
+    if not isinstance(samples, list) or len(samples) != SAMPLING["samples"]:
+        count = len(samples) if isinstance(samples, list) else 0
+        return f"樣本數 {count}，須為 {SAMPLING['samples']}"
+    for index, sample in enumerate(samples, 1):
+        if not isinstance(sample, dict):
+            return f"樣本 {index} 格式無效"
+        if workload.download_bytes and sample.get("bytes") != workload.download_bytes:
+            return f"樣本 {index} 傳輸量異常"
+        if name != "analyze_clear":
+            continue
+        rounds = sample.get("rounds")
+        if (
+            not isinstance(rounds, list)
+            or len(rounds) != workload.rounds
+            or not all(
+                isinstance(item, dict) and all(is_measurement(item.get(key)) for key in ROUND_KEYS)
+                for item in rounds
+            )
+        ):
+            return f"樣本 {index} 清空輪次不完整"
+        summary = {
+            "post_clear_rss_max_bytes": max(item["rss_bytes"] for item in rounds),
+            "unreleased_requests": sum(item["unreleased_requests"] for item in rounds),
+            "unreleased_leases": sum(item["unreleased_leases"] for item in rounds),
+        }
+        if any(is_measurement(sample.get(k)) and sample[k] != v for k, v in summary.items()):
+            return f"樣本 {index} 清空摘要與各輪不符"
+    return None
+
+
+def compare(baseline: Any, candidate: Any) -> tuple[list[str], int]:
     """比較兩份報告；回傳輸出行與退出碼（0 無異常、1 待複測、2 有無法比較項目）。
 
-    中位數一律由原始樣本重算；任一樣本缺值即該指標無法比較，不報改善比例。
+    先逐份核對必要資料，再由原始樣本重算中位數；缺漏只排除受影響的案例或指標，不報改善比例。
     未釋放工作只列絕對數，不以百分比表示。
     """
-    lines: list[str] = []
+    sides = (("基準", baseline), ("候選", candidate))
+    lines = [
+        f"{side}：無法比較（{issue}）" for side, report in sides for issue in report_issues(report)
+    ]
+    if lines:
+        return lines, 2
     incomparable = retest = False
     env_diff = [
-        key
-        for key in ENV_KEYS
-        if baseline.get("environment", {}).get(key) != candidate.get("environment", {}).get(key)
+        key for key in ENV_KEYS if baseline["environment"][key] != candidate["environment"][key]
     ]
-    if baseline.get("sampling") != candidate.get("sampling"):
-        env_diff.append("sampling")
-    for name in dict.fromkeys([*baseline.get("cases", {}), *candidate.get("cases", {})]):
-        base_case = baseline.get("cases", {}).get(name)
-        cand_case = candidate.get("cases", {}).get(name)
-        if base_case is None or cand_case is None:
-            lines.append(f"{name}：無法比較（{'基準' if base_case is None else '候選'}缺少此案例）")
-            incomparable = True
-            continue
+    for name in dict.fromkeys([*baseline["cases"], *candidate["cases"]]):
+        reasons = [
+            f"{side}缺少此案例" if name not in report["cases"] else f"{side}{issue}"
+            for side, report in sides
+            if name not in report["cases"] or (issue := case_issue(name, report["cases"][name]))
+        ]
         if env_diff:
-            lines.append(f"{name}：無法比較（環境不符：{'、'.join(env_diff)}）")
+            reasons.append(f"環境不符：{'、'.join(env_diff)}")
+        if reasons:
+            lines.append(f"{name}：無法比較（{'；'.join(reasons)}）")
             incomparable = True
             continue
-        params = sorted(
-            key
-            for key in {*base_case["parameters"], *cand_case["parameters"]}
-            if base_case["parameters"].get(key) != cand_case["parameters"].get(key)
-        )
-        if params:
-            lines.append(f"{name}：無法比較（負載不符：{'、'.join(params)}）")
-            incomparable = True
-            continue
-        metrics = dict.fromkeys(
-            key
-            for case in (base_case, cand_case)
-            for sample in case["samples"]
-            for key in numeric_metrics(sample)
-        )
-        for metric in metrics:
-            if metric == "bytes":
-                continue
-            values = []
-            for case in (base_case, cand_case):
-                found = [sample.get(metric) for sample in case["samples"]]
-                ok = bool(found) and all(type(value) in (int, float) for value in found)
-                values.append(found if ok else None)
-            base_values, cand_values = values
-            if base_values is None or cand_values is None:
-                side = "基準" if base_values is None else "候選"
-                lines.append(f"{name} {metric}：無法比較（{side}缺少取樣）")
+        for metric in (*CASE_METRICS[name], *COMMON_METRICS):
+            base_values, cand_values = (
+                [sample.get(metric) for sample in report["cases"][name]["samples"]]
+                for _side, report in sides
+            )
+            missing = [
+                side
+                for (side, _report), values in zip(sides, (base_values, cand_values), strict=True)
+                if not all(is_measurement(value) for value in values)
+            ]
+            if missing:
+                lines.append(f"{name} {metric}：無法比較（{'、'.join(missing)}缺少有效取樣）")
                 incomparable = True
                 continue
             if metric.startswith("unreleased_"):
@@ -652,16 +726,21 @@ def main(argv: list[str] | None = None) -> int:
     run_parser = sub.add_parser("run", help="執行案例並寫出 JSON 報告")
     run_parser.add_argument("--case", action="append", choices=[*WORKLOADS, "all"], required=True)
     run_parser.add_argument("--output", type=Path, required=True)
-    run_parser.add_argument("--samples", type=int, default=5)
-    run_parser.add_argument("--warmup", type=int, default=1)
+    run_parser.add_argument("--samples", type=int, default=SAMPLING["samples"])
+    run_parser.add_argument("--warmup", type=int, default=SAMPLING["warmup"])
     compare_parser = sub.add_parser("compare", help="比較基準與候選報告")
     compare_parser.add_argument("baseline", type=Path)
     compare_parser.add_argument("candidate", type=Path)
     args = parser.parse_args(argv)
     if args.command == "compare":
-        reports = [
-            json.loads(path.read_text(encoding="utf-8")) for path in (args.baseline, args.candidate)
-        ]
+        try:
+            reports = [
+                json.loads(path.read_text(encoding="utf-8"))
+                for path in (args.baseline, args.candidate)
+            ]
+        except (OSError, ValueError):
+            print("無法比較：報告檔無法讀取或不是有效的 JSON")
+            return 2
         lines, code = compare(*reports)
         print("\n".join(lines))
         return code

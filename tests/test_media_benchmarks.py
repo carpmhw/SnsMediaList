@@ -1,11 +1,12 @@
 """驗證本機媒體資源基準的合成負載、取樣清理與報告比較契約，不連線任何平台。"""
 
 import asyncio
+import copy
 import importlib.util
 import json
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
@@ -178,7 +179,7 @@ def test_stats_expose_only_counters() -> None:
 
 
 def report(**cases: dict[str, Any]) -> dict[str, Any]:
-    """建立最小可比較報告；環境與取樣設定固定，案例由呼叫端提供。"""
+    """建立可比較報告；環境與取樣設定固定，案例由呼叫端提供。"""
     return {
         "schema": 1,
         "revision": {"commit": "abc", "dirty": False},
@@ -198,111 +199,253 @@ def report(**cases: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def case(values: list[dict[str, float]], **parameters: Any) -> dict[str, Any]:
-    """以原始樣本建立案例；中位數欄位故意填錯，確認比較一律由原始樣本重算。"""
-    return {
-        "parameters": {"media_per_result": 10, "download_bytes": 0, **parameters},
-        "samples": values,
-        "median": {"first_preview_ms": -1},
-    }
+def full_case(name: str, **metrics: float | list[float]) -> dict[str, Any]:
+    """依正式負載建立完整五筆樣本的案例；單值套用到每筆，清單依序指定各筆。
+
+    中位數欄位故意填錯，確認比較一律由原始樣本重算。
+    """
+    workload = load_module().WORKLOADS[name]
+    defaults: dict[str, Any] = {"cpu_ms": 100, "peak_rss_bytes": 80_000_000}
+    if name == "video_stream":
+        defaults |= {"stream_ms": 200, "bytes": workload.download_bytes}
+    elif name == "analyze_clear":
+        defaults |= {
+            "analyze_clear_ms": 7000,
+            "post_clear_rss_max_bytes": 81_000_000,
+            "unreleased_requests": 0,
+            "unreleased_leases": 0,
+        }
+    else:
+        defaults |= {"first_preview_ms": 500, "all_previews_ms": 900}
+        if name == "group_switch":
+            defaults["group_switch_ms"] = 2
+    samples: list[dict[str, Any]] = []
+    for index in range(5):
+        sample = {
+            key: value[index] if isinstance(value, list) else value
+            for key, value in {**defaults, **metrics}.items()
+        }
+        if name == "analyze_clear":
+            sample["rounds"] = [
+                {"rss_bytes": 81_000_000, "unreleased_requests": 0, "unreleased_leases": 0}
+                for _ in range(workload.rounds)
+            ]
+            for key in ("unreleased_requests", "unreleased_leases"):
+                sample["rounds"][-1][key] = sample[key]
+        samples.append(sample)
+    return {"parameters": workload.parameters(), "samples": samples, "median": {"cpu_ms": -1}}
 
 
-def samples(metric: str, *values: float, **extra: float) -> list[dict[str, float]]:
-    """以單一指標數列建立樣本，每輪另附固定欄位。"""
-    return [{"cpu_ms": 100, **extra, metric: value} for value in values]
+def full_report() -> dict[str, Any]:
+    """建立五案俱全的正常報告。"""
+    return report(**{name: full_case(name) for name in load_module().WORKLOADS})
+
+
+@pytest.mark.parametrize("name", ["first_preview", "video_stream", "analyze_clear", None])
+def test_complete_report_matches_itself(name: str | None) -> None:
+    """單案或五案的完整報告自比皆為 0，單案不要求其餘四案。"""
+    module = load_module()
+    data = report(**{name: full_case(name)}) if name else full_report()
+    lines, code = module.compare(data, copy.deepcopy(data))
+    assert code == 0, lines
+    assert "無法比較" not in "\n".join(lines)
 
 
 def test_thirty_percent_regression_is_marked_for_retest() -> None:
     """首張預覽中位數 500→650 顯示 +30.0% 並標記待複測，退出碼為 1。"""
-    module = load_module()
-    base = report(first_preview=case(samples("first_preview_ms", 400, 500, 900)))
-    cand = report(first_preview=case(samples("first_preview_ms", 640, 650, 660)))
-    lines, code = module.compare(base, cand)
+    base = report(
+        first_preview=full_case("first_preview", first_preview_ms=[1, 400, 500, 900, 901])
+    )
+    cand = report(first_preview=full_case("first_preview", first_preview_ms=650))
+    lines, code = load_module().compare(base, cand)
     line = next(item for item in lines if "first_preview_ms" in item)
     assert "500 → 650" in line and "+30.0%" in line and "待複測" in line
     assert code == 1
 
 
 def test_within_threshold_and_improvement_exit_zero() -> None:
-    """增加未逾 20% 或改善時不標記，退出碼為 0。"""
+    """增加恰為 20% 或改善時不標記，退出碼為 0。"""
     module = load_module()
-    base = report(first_preview=case(samples("first_preview_ms", 500, 500, 500)))
-    cand = report(first_preview=case(samples("first_preview_ms", 600, 600, 600)))
+    base = report(first_preview=full_case("first_preview", first_preview_ms=500))
+    cand = report(first_preview=full_case("first_preview", first_preview_ms=600))
     lines, code = module.compare(base, cand)
     assert code == 0 and "+20.0%" in "\n".join(lines) and "待複測" not in "\n".join(lines)
-    _lines, code = module.compare(cand, base)
-    assert code == 0
+    assert module.compare(cand, base)[1] == 0
 
 
 def test_zero_baseline_reports_absolute_difference_only() -> None:
     """零基準不算百分比，只列絕對差。"""
-    module = load_module()
-    base = report(first_preview=case(samples("cpu_ms", 0, 0, 0)))
-    cand = report(first_preview=case(samples("cpu_ms", 10, 10, 10)))
-    lines, code = module.compare(base, cand)
+    base = report(first_preview=full_case("first_preview", cpu_ms=0))
+    cand = report(first_preview=full_case("first_preview", cpu_ms=10))
+    lines, code = load_module().compare(base, cand)
     line = next(item for item in lines if "cpu_ms" in item)
     assert "零基準" in line and "+10" in line and "%" not in line
     assert code == 0
 
 
-def test_missing_cpu_sample_is_not_comparable() -> None:
-    """候選任一輪缺少 CPU 取樣：該指標不報比例、指出缺項，退出碼為 2。"""
-    module = load_module()
-    base = report(first_preview=case(samples("first_preview_ms", 500, 500)))
-    broken = samples("first_preview_ms", 100, 100)
-    del broken[1]["cpu_ms"]
-    lines, code = module.compare(base, report(first_preview=case(broken)))
-    line = next(item for item in lines if "cpu_ms" in item)
-    assert "無法比較" in line and "候選缺少取樣" in line and "%" not in line
+@pytest.mark.parametrize("data", [{}, [], None, "x"])
+def test_empty_or_malformed_reports_are_not_comparable(data: Any) -> None:
+    """雙方皆為空或非物件時不視為相符。"""
+    lines, code = load_module().compare(data, data)
+    assert code == 2
+    assert lines and all("無法比較" in line for line in lines)
+
+
+def test_report_without_cases_names_the_missing_part() -> None:
+    """環境完整但沒有案例時指出缺少案例。"""
+    lines, code = load_module().compare(report(), report())
+    assert code == 2 and "缺少案例" in "\n".join(lines)
+
+
+def drop(sample: dict[str, Any], key: str) -> None:
+    """移除樣本欄位，模擬缺測。"""
+    del sample[key]
+
+
+BREAKS: list[tuple[str, str, Callable[[dict[str, Any]], Any], str]] = [
+    ("four-samples", "first_preview", lambda c: c["samples"].pop(), "樣本數"),
+    ("no-samples", "first_preview", lambda c: c.update(samples=None), "樣本數"),
+    ("sample-type", "first_preview", lambda c: c["samples"].__setitem__(0, 1), "樣本 1"),
+    ("parameters", "video_stream", lambda c: c["parameters"].update(download_bytes=1), "download"),
+    ("one-byte", "video_stream", lambda c: c["samples"][2].update(bytes=1), "樣本 3 傳輸量"),
+    ("no-bytes", "video_stream", lambda c: drop(c["samples"][0], "bytes"), "樣本 1 傳輸量"),
+    ("rounds-short", "analyze_clear", lambda c: c["samples"][1]["rounds"].pop(), "樣本 2 清空輪次"),
+    (
+        "round-rss",
+        "analyze_clear",
+        lambda c: drop(c["samples"][0]["rounds"][4], "rss_bytes"),
+        "樣本 1 清空輪次",
+    ),
+    (
+        "round-summary",
+        "analyze_clear",
+        lambda c: c["samples"][0]["rounds"][4].update(unreleased_leases=3),
+        "樣本 1 清空摘要",
+    ),
+]
+
+
+@pytest.mark.parametrize("both", [True, False], ids=["both", "candidate"])
+@pytest.mark.parametrize(
+    ("name", "mutate", "reason"),
+    [item[1:] for item in BREAKS],
+    ids=[item[0] for item in BREAKS],
+)
+def test_invalid_case_is_rejected_without_ratio(
+    name: str, mutate: Callable[[dict[str, Any]], Any], reason: str, both: bool
+) -> None:
+    """樣本數、負載、傳輸量或清空輪次不符時整案不比較；雙方同樣缺漏也不放行，其餘案例照常。"""
+    base, cand = full_report(), full_report()
+    for data in (base, cand) if both else (cand,):
+        mutate(data["cases"][name])
+    lines, code = load_module().compare(base, cand)
+    assert code == 2
+    affected = [line for line in lines if line.startswith(name)]
+    assert affected and all("無法比較" in line and "%" not in line for line in affected)
+    assert any(reason in line for line in affected)
+    assert sum("%" in line for line in lines) > 0
+
+
+@pytest.mark.parametrize("both", [True, False], ids=["both", "candidate"])
+@pytest.mark.parametrize("value", [None, float("nan"), float("inf"), -1, True, "5"])
+@pytest.mark.parametrize(
+    ("name", "metric"),
+    [
+        ("first_preview", "cpu_ms"),
+        ("story_list", "all_previews_ms"),
+        ("group_switch", "group_switch_ms"),
+        ("video_stream", "stream_ms"),
+        ("analyze_clear", "peak_rss_bytes"),
+    ],
+)
+def test_missing_or_invalid_metric_is_not_comparable(
+    name: str, metric: str, value: Any, both: bool
+) -> None:
+    """任一筆指標缺少、非有限或為負時該指標不報比例；其他指標仍可比較。"""
+    base, cand = report(**{name: full_case(name)}), report(**{name: full_case(name)})
+    for data in (base, cand) if both else (cand,):
+        data["cases"][name]["samples"][1][metric] = value
+    lines, code = load_module().compare(base, cand)
+    line = next(item for item in lines if metric in item)
+    assert "無法比較" in line and "%" not in line
+    assert ("基準" if both else "候選") in line
+    assert any("%" in item for item in lines)
     assert code == 2
 
 
-def test_different_video_size_is_not_comparable() -> None:
-    """影片大小不同即整案無法比較，不輸出任何改善比例。"""
-    module = load_module()
-    base = report(video_stream=case(samples("stream_ms", 900), download_bytes=128 * MIB))
-    cand = report(video_stream=case(samples("stream_ms", 100), download_bytes=64 * MIB))
-    lines, code = module.compare(base, cand)
-    assert lines == ["video_stream：無法比較（負載不符：download_bytes）"]
-    assert code == 2
+def test_cpu_missing_from_every_sample_is_reported() -> None:
+    """雙方所有樣本都沒有 CPU 欄位時仍列出缺項，不會因欄位消失而通過。"""
+    data = report(first_preview=full_case("first_preview"))
+    for sample in data["cases"]["first_preview"]["samples"]:
+        drop(sample, "cpu_ms")
+    lines, code = load_module().compare(data, copy.deepcopy(data))
+    assert code == 2 and any("cpu_ms" in line and "無法比較" in line for line in lines)
 
 
-def test_environment_or_sampling_mismatch_is_not_comparable() -> None:
-    """主機或取樣設定不同時全部案例無法比較；只有修訂版與服務版本可不同。"""
+@pytest.mark.parametrize("key", ["os", "host_id", "chromium", "playwright"])
+def test_environment_missing_on_both_sides_is_rejected(key: str) -> None:
+    """雙方共同缺少必要環境欄位時不視為環境相同。"""
+    data = report(first_preview=full_case("first_preview"))
+    del data["environment"][key]
+    lines, code = load_module().compare(data, copy.deepcopy(data))
+    assert code == 2 and key in "\n".join(lines) and "%" not in "\n".join(lines)
+
+
+def test_declared_sampling_must_match_the_contract() -> None:
+    """雙方都宣告並只提供四筆樣本仍不可比較。"""
+    data = report(first_preview=full_case("first_preview"))
+    data["sampling"]["samples"] = 4
+    data["cases"]["first_preview"]["samples"].pop()
+    lines, code = load_module().compare(data, copy.deepcopy(data))
+    assert code == 2 and "取樣設定" in "\n".join(lines)
+
+
+def test_environment_mismatch_is_not_comparable() -> None:
+    """主機不同時全部案例無法比較；只有修訂版與服務版本可不同。"""
     module = load_module()
-    base = report(first_preview=case(samples("first_preview_ms", 500)))
-    cand = report(first_preview=case(samples("first_preview_ms", 500)))
+    base = report(first_preview=full_case("first_preview"))
+    cand = copy.deepcopy(base)
     cand["revision"] = {"commit": "def", "dirty": True}
     cand["environment"]["sns_media_list"] = "0.2.0"
     assert module.compare(base, cand)[1] == 0
     cand["environment"]["host_id"] = "other"
-    cand["sampling"] = {**cand["sampling"], "samples": 3}
     lines, code = module.compare(base, cand)
-    assert lines == ["first_preview：無法比較（環境不符：host_id、sampling）"]
+    assert lines == ["first_preview：無法比較（環境不符：host_id）"]
     assert code == 2
 
 
-def test_missing_case_and_unreleased_work_are_listed_separately() -> None:
-    """缺少案例列為無法比較；未釋放工作只列絕對數並標記待複測。"""
-    module = load_module()
+def test_missing_case_takes_priority_over_retest() -> None:
+    """缺少案例列為無法比較；未釋放工作只列絕對數並標記待複測，退出碼仍以 2 優先。"""
     base = report(
-        first_preview=case(samples("first_preview_ms", 500)),
-        analyze_clear=case(samples("unreleased_requests", 0, 0)),
+        first_preview=full_case("first_preview"), analyze_clear=full_case("analyze_clear")
     )
-    cand = report(analyze_clear=case(samples("unreleased_requests", 0, 2)))
-    lines, code = module.compare(base, cand)
+    cand = report(analyze_clear=full_case("analyze_clear", unreleased_requests=[0, 0, 2, 0, 0]))
+    lines, code = load_module().compare(base, cand)
     assert "first_preview：無法比較（候選缺少此案例）" in lines
     line = next(item for item in lines if "unreleased_requests" in item)
     assert "未釋放工作 2" in line and "%" not in line and "待複測" in line
     assert code == 2
 
 
-def test_compare_cli_exit_code(tmp_path: Path) -> None:
-    """CLI compare 輸出比較行並以比較結果作為退出碼。"""
+def test_unknown_case_is_rejected() -> None:
+    """未知案例名稱沒有可核對的負載契約，不可比較。"""
+    data = report(other=full_case("first_preview"))
+    lines, code = load_module().compare(data, copy.deepcopy(data))
+    assert code == 2 and "未知案例" in "\n".join(lines)
+
+
+def test_compare_cli_exit_code(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """CLI compare 以比較結果作為退出碼；檔案缺少或不是 JSON 時回傳 2。"""
     module = load_module()
-    base = tmp_path / "base.json"
-    cand = tmp_path / "cand.json"
-    base.write_text(json.dumps(report(first_preview=case(samples("first_preview_ms", 500)))))
-    cand.write_text(json.dumps(report(first_preview=case(samples("first_preview_ms", 650)))))
+    base, cand, bad = (tmp_path / name for name in ("base.json", "cand.json", "bad.json"))
+    base.write_text(json.dumps(report(first_preview=full_case("first_preview"))))
+    cand.write_text(
+        json.dumps(report(first_preview=full_case("first_preview", first_preview_ms=650)))
+    )
+    bad.write_text("{")
     assert module.main(["compare", str(base), str(cand)]) == 1
     assert module.main(["compare", str(base), str(base)]) == 0
+    capsys.readouterr()
+    for other in (bad, tmp_path / "missing.json"):
+        assert module.main(["compare", str(base), str(other)]) == 2
+        assert "無法比較" in capsys.readouterr().out

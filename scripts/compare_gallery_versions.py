@@ -40,6 +40,7 @@ SUITES: dict[str, tuple[str, ...]] = {
         "tests/unit/test_logging.py",
     ),
 }
+PROBE = "scripts/gallery_case_probe.py"
 PINNED_FILES = ("pyproject.toml", "uv.lock", "LICENSES/gallery-dl.txt")
 PENDING = (
     "人工核對官方 release notes 與授權變更",
@@ -75,7 +76,10 @@ def isolated_environment() -> dict[str, str]:
 
 
 def run(command: Sequence[str], directory: Path, stage: str, **extra: str) -> str:
-    """在指定目錄執行必要指令；失敗即中止比較，只顯示 uv 等工具的末行訊息。"""
+    """在指定目錄執行必要指令；失敗即中止比較。
+
+    子程序輸出可能含憑證、媒體網址或 DataJob，因此錯誤只帶固定階段、原因與退出碼，不引用任何原文。
+    """
     try:
         completed = subprocess.run(
             command,
@@ -86,11 +90,12 @@ def run(command: Sequence[str], directory: Path, stage: str, **extra: str) -> st
             check=False,
             timeout=COMMAND_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise CompareError(f"{stage}：指令無法執行或逾時") from error
+    except subprocess.TimeoutExpired:
+        raise CompareError(f"{stage}：指令逾時") from None
+    except OSError:
+        raise CompareError(f"{stage}：指令無法啟動") from None
     if completed.returncode:
-        detail = " ".join(completed.stderr.strip().splitlines()[-3:])
-        raise CompareError(f"{stage}：{detail or '指令失敗'}")
+        raise CompareError(f"{stage}：指令失敗（退出碼 {completed.returncode}）")
     return completed.stdout
 
 
@@ -158,14 +163,17 @@ def run_suite(copy: Path, name: str, arguments: Sequence[str]) -> dict[str, Any]
         return {"completed": False, "tests": {}}
     if completed.returncode not in (0, 1) or not report.is_file():
         return {"completed": False, "tests": {}}
-    tests = read_junit(report)
+    try:
+        tests = read_junit(report)
+    except ElementTree.ParseError:
+        return {"completed": False, "tests": {}}
     # 退出碼必須與逐項結果一致，否則代表測試以外的失敗。
     consistent = (completed.returncode == 1) == ("failed" in tests.values())
     return {"completed": consistent and bool(tests), "tests": tests}
 
 
 def run_side(copy: Path, version: str) -> dict[str, Any]:
-    """同步一端環境，執行全部測試與合成案例；探針固定取自目前工具，兩端相同。"""
+    """同步一端環境，執行全部測試與合成案例；探針取自該副本，與報告所列修訂一致。"""
     label = f"{copy.name}（{version}）"
     print(f"[{label}] 建立環境", file=sys.stderr)
     run(("uv", "sync", "--locked", "--extra", "dev", "--python", "3.12"), copy, f"{label} 建立環境")
@@ -174,8 +182,11 @@ def run_side(copy: Path, version: str) -> dict[str, Any]:
         print(f"[{label}] 執行 {name}", file=sys.stderr)
         suites[name] = run_suite(copy, name, arguments)
     print(f"[{label}] 執行合成案例", file=sys.stderr)
-    probe = ROOT / "scripts" / "gallery_case_probe.py"
-    output = json.loads(run((*RUN, "python", str(probe)), copy, f"{label} 合成案例"))
+    stage = f"{label} 合成案例"
+    try:
+        output = json.loads(run((*RUN, "python", PROBE), copy, stage))
+    except json.JSONDecodeError:
+        raise CompareError(f"{stage}：輸出格式無效") from None
     return {"expected_version": version, "suites": suites, **output}
 
 
@@ -249,7 +260,8 @@ def evaluate(baseline: Mapping[str, Any], candidate: Mapping[str, Any]) -> dict[
             groups["improvements" if repaired else "regressions"].append(entry)
         elif second["status"] == "failed":
             groups["existing_failures"].append(entry)
-    if groups["regressions"]:
+    # 案例恢復正常仍可能伴隨畫質等變化，改善中的語意差異同樣須人工審閱。
+    if groups["regressions"] or any(e.get("differences") for e in groups["improvements"]):
         decision = "incompatible"
     elif groups["not_run"] or groups["existing_failures"]:
         decision = "incomplete"
@@ -292,7 +304,7 @@ def render(report: Mapping[str, Any]) -> str:
         "- 部署結論：不可部署，尚待下列驗證",
     ]
     if report["dirty"]:
-        lines.append("- 注意：工作區有未提交變更，本次只比較已提交的 HEAD。")
+        lines.append("- 注意：工作區有未提交變更，本次只比較已提交的 HEAD，含其中的探針。")
     for key, title in (
         ("regressions", "新回歸與語意差異"),
         ("existing_failures", "既有失敗"),
@@ -301,7 +313,8 @@ def render(report: Mapping[str, Any]) -> str:
     ):
         lines += ["", f"### {title}（{len(report[key])}）", ""]
         for entry in report[key]:
-            lines.append(f"- `{entry['check']}`")
+            review = "（含語意差異，須人工審閱）" if entry.get("differences") else ""
+            lines.append(f"- `{entry['check']}`{review}")
             lines += [
                 f"  - `{item['field']}`：`{item['baseline']}` → `{item['candidate']}`"
                 for item in entry.get("differences", ())
@@ -314,7 +327,7 @@ def render(report: Mapping[str, Any]) -> str:
 
 def compare(candidate: str) -> dict[str, Any]:
     """建立兩份副本並執行比較；無關依賴漂移時在執行測試前停止。"""
-    current = read_project_pin()
+    current = read_project_pin(ROOT)
     before = workspace_state()
     revision = run(("git", "rev-parse", "HEAD"), ROOT, "讀取修訂").strip()
     with tempfile.TemporaryDirectory(prefix="sns-gallery-compare-") as directory:
@@ -323,6 +336,8 @@ def compare(candidate: str) -> dict[str, Any]:
         copies = {name: Path(directory) / name for name in ("baseline", "candidate")}
         for copy in copies.values():
             shutil.unpack_archive(archive, copy, filter="data")
+            if not (copy / PROBE).is_file():
+                raise CompareError(f"匯出來源：HEAD 缺少合成案例探針 {PROBE}，請先提交")
         committed = read_project_pin(copies["baseline"])
         if committed != current:
             raise CompareError("工作區的 gallery-dl pin 與 HEAD 不同，請先提交或還原")
