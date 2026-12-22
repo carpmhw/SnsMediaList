@@ -661,7 +661,7 @@ docker compose logs --no-log-prefix --since 10m app
 | `extraction_timeout` | 504 | extractor 超過期限；查 network／CONNECT proxy，不直接提高 timeout。 |
 | `extraction_failed` | 502 | 無法細分的失敗，包含僅有 5xx 或 configured Story 僅有 HTTP 401/403；不能據此判定 Cookie 或 Story 狀態。 |
 
-**先區分帳號解析與 Story 查詢。** DataJob `NotFoundError` 或等價 stderr 出現 `Requested user could not be found` 時，即使同來源有 404，仍回 `extraction_failed`／502、`extractor_process_unclassified`。Story 或對象不明的 NotFound／404 仍按 `story_unavailable` 處理，429 優先。單看 `extractor_error_type=not_found` 不能證明 Story 失效，請查[帳號解析流程](#story-graphql-靜態資源與-connect-proxy)。
+**先區分帳號解析與 Story 查詢。** DataJob `NotFoundError` 或等價 stderr 出現 `Requested user could not be found` 時，即使同來源有 404，仍回 `extraction_failed`／502、`extractor_process_unclassified`。Story 或對象不明的 NotFound／404 仍按 `story_unavailable` 處理，429 優先。單看 `extractor_error_type=not_found` 不能證明 Story 失效，請查[帳號解析流程](#instagram-graphql-靜態資源與-connect-proxy)。
 
 ### Failure stage
 
@@ -767,11 +767,14 @@ printf '%s\n' \
 
 此相容性處理不表示所有 `KeyError: 'width'` 或 HTTP 403 都由相同原因造成；configured Story 模糊 403 仍依既有一般錯誤契約處理。
 
-### Story GraphQL 靜態資源與 CONNECT proxy
+<a id="story-graphql-靜態資源與-connect-proxy"></a>
+### Instagram GraphQL 靜態資源與 CONNECT proxy
 
-帳號解析從個人頁讀取 `profile_id`，再查詢 `PolarisProfilePageContentQuery`。這是同一受限子程序內的操作，不是第二次擷取；共用總期限、唯讀 Cookie 與 CONNECT proxy，不重試。`user-strategy` 已由上游移除。
+**適用範圍：** Story 的帳號與內容查詢，以及擷取器已登入（配置 Cookie）時的貼文與 Reel。匿名貼文與 Reel 使用另一個端點，不需要下述靜態資源。
 
-尋找 GraphQL `doc_id` 時，擷取器可從 `static.cdninstagram.com` 讀取 JavaScript。只允許此精確主機，仍須驗證 HTTPS CONNECT、443、DNS A／AAAA 公開 IP 並固定連線目的地。若頁面回 200、靜態資源卻出現 `ProxyError`／CONNECT 403，先查執行中映像的白名單；本機代理也可能回 403。白名單更新須建置並替換映像，重啟舊映像無效。
+Story 帳號解析從個人頁讀取 `profile_id`，再查詢 `PolarisProfilePageContentQuery`。這是同一受限子程序內的操作，不是第二次擷取；共用總期限、唯讀 Cookie 與 CONNECT proxy，不重試。`user-strategy` 已由上游移除。
+
+尋找 GraphQL `doc_id` 時，擷取器會從 `static.cdninstagram.com` 讀取 JavaScript。只允許此精確主機，仍須驗證 HTTPS CONNECT、443、DNS A／AAAA 公開 IP 並固定連線目的地。若頁面回 200、靜態資源卻出現 `ProxyError`／CONNECT 403，先查執行中映像的白名單；本機代理也可能回 403。白名單更新須建置並替換映像，重啟舊映像無效。
 
 Cookie 檔案存在、同步、格式／權限檢查通過、瀏覽器可見或一般貼文成功，都不能證明 Story session 有效。驗收分列：
 

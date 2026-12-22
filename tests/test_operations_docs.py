@@ -46,6 +46,7 @@ LEGACY_OPERATIONS_ANCHORS = (
     "instagram-story-extraction-diagnostics",
     "instagram-extractor-compatibility",
     "owner-controlled-manual-smoke-tests",
+    "story-graphql-靜態資源與-connect-proxy",
 )
 
 
@@ -187,6 +188,15 @@ def test_story_user_resolution_guidance_matches_production_command() -> None:
     assert "PolarisProfilePageContentQuery" in section
     assert "不是第二次擷取" in section
     assert "總期限" in section
+
+
+def test_graphql_static_host_guidance_covers_authenticated_posts() -> None:
+    """靜態資源說明須涵蓋登入後的貼文與 Reel，不讓維運者誤以為只影響 Story。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("### Instagram GraphQL 靜態資源與 CONNECT proxy")[2]
+    section = section.partition("\n## ")[0]
+    for text in ("已登入", "貼文", "Reel", "匿名", "static.cdninstagram.com", "CONNECT 403"):
+        assert text in section, text
 
 
 def test_story_user_not_found_guidance_distinguishes_account_from_media() -> None:
