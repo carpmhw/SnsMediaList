@@ -120,6 +120,10 @@ echo "exit=$?"
 | `SNS_MEDIA_EXTRACTION_BODY_LIMIT_BYTES` | 4096 bytes |
 | `SNS_MEDIA_MAX_EXTRACTIONS` | 1，REST／MCP 共用 |
 
+**剩餘時間標頭：** REST 分析成功時回應 `X-SNS-Media-TTL-Seconds`，值為本組參照最早到期前的剩餘整秒，以服務的單調時鐘換算、向下取整且不小於 0。錯誤回應、媒體預檢與下載都不附此標頭，也不刷新 token；JSON、OpenAPI 與 MCP 結果不變。網頁只接受 0–3600 的十進位整數，依收到當下的本機時間顯示預估剩餘時間；值缺漏或不合法時不顯示估計，其他操作照常。
+
+這只是預估：服務重啟會讓參照全部失效，來源 CDN 或 Story 本身也可能提前不可用；是否真的過期仍以下載或檢視回報的錯誤為準。Reverse proxy 若移除未知回應標頭，網頁只會隱藏估計，不影響分析或下載；需要提示時請確認入口原樣轉送此標頭。
+
 ### 媒體傳輸與限流
 
 | 設定 | 預設值 |
@@ -298,6 +302,90 @@ services:
 `media_type` 為 `image` 或 `video`，X 動畫 GIF 以 `video` 表示；缺少的作者、描述、尺寸或時長可為 null。媒體維持來源順序、最多 20 項，精確 Story 只輸出一個主要媒體。
 
 [帳號 Story 清單](#帳號-story-清單)的 `post_url` 為帳號 Stories 標準網址，各則有獨立檔名與 token；超量回 `isError`，不回傳部分結果。
+
+### Client 端解讀結果
+
+工具只回傳逐項資料，沒有摘要或到期欄位；數量由 Client 自行計算。以下為合成結果：一張圖片、一個以影片表示的 X 動畫，另有一個不可用項目。
+
+```json
+{
+  "platform": "x",
+  "post_url": "https://x.com/example/status/123/",
+  "author": "example",
+  "description": null,
+  "unavailable_media_count": 1,
+  "media": [
+    {
+      "media_type": "image",
+      "filename": "x-example-123-01.jpg",
+      "width": 1200,
+      "height": 800,
+      "duration": null,
+      "preview_url": "/placeholder.svg",
+      "download_url": "/api/media/example-image-token/download"
+    },
+    {
+      "media_type": "video",
+      "filename": "x-example-123-02.mp4",
+      "width": 640,
+      "height": 360,
+      "duration": 3.2,
+      "preview_url": null,
+      "download_url": "/api/media/example-video-token/download"
+    }
+  ]
+}
+```
+
+`call_result` 為官方 Python SDK `call_tool()` 的回傳值：
+
+```python
+import json
+
+
+def summarize(call_result):
+    """成功時只回傳統計，失敗時只回傳公開錯誤碼；兩者都不含短效連結。"""
+    payload = json.loads(call_result.content[0].text)
+    if call_result.is_error:
+        return {"error": payload["code"]}
+    kinds = [item["media_type"] for item in payload["media"]]
+    previews = [item["preview_url"] for item in payload["media"]]
+    return {
+        "image": kinds.count("image"),
+        "video": kinds.count("video"),
+        "downloadable": len(kinds),
+        "unavailable": payload["unavailable_media_count"],
+        "without_preview": sum(
+            url is None or url.endswith("/placeholder.svg") for url in previews
+        ),
+        "order": kinds,
+    }
+
+
+def resolve_link(link, service_origin):
+    """相對連結只接到已知且可信的服務入口；絕對連結與空預覽原樣回傳。"""
+    if link is None or link.startswith("https://") or link.startswith("http://"):
+        return link
+    if service_origin is None or not link.startswith("/") or link.startswith("//"):
+        raise ValueError("需要可信的服務入口")
+    return service_origin.rstrip("/") + link
+```
+
+合成結果的摘要：
+
+```json
+{"image": 1, "video": 1, "downloadable": 2, "unavailable": 1, "without_preview": 2, "order": ["image", "video"]}
+```
+
+- **數量：** `media` 只含可下載項目並維持來源順序，不可用項目只計入 `unavailable_media_count`，兩者分開呈現。
+- **空預覽：** `preview_url` 為 null 或 `/placeholder.svg` 只表示沒有縮圖，不代表下載失敗。
+- **相對連結：** 服務入口由使用者或管理者提供，例如 `http://127.0.0.1:8000`；不要從回應標頭或貼文網址推導，也不要接在 `/mcp` 之後。已設定 `SNS_MEDIA_PUBLIC_BASE_URL` 時，直接使用回傳的絕對連結。私有服務不需要為此公開。
+- **連結失效：** 媒體連結回 404 或 410 時已無法使用，也不會自動更新。告知使用者，由使用者決定是否重新擷取；結果沒有期限欄位，不要猜測剩餘時間。
+- **錯誤：** 依 `code` 分流，不比對 `message` 文案。完整說明見 [README 常見錯誤](README.md#常見錯誤)。
+  - `extraction_limit_exceeded`：帳號 Story 清單超量時，請改用單則連結；單篇貼文或狀態超量時，請聯絡服務管理者確認上限。
+  - `platform_authentication_failed`、`story_auth_required`：請服務管理者核對平台登入設定。
+  - `local_rate_limited`、`upstream_rate_limited`：稍候再由使用者重試。
+- **隱私：** 持有短效連結的人即可存取媒體。只輸出摘要，不要記錄完整連結或 token。
 
 ### 結果、錯誤與排錯
 
@@ -493,6 +581,7 @@ batch UI 不會改變 `SNS_MEDIA_MAX_EXTRACTIONS`；最多五個 URL 由瀏覽�
 | 同名 | 檔案或目錄同名時加數字後綴，如 `media (1).jpg`，不覆寫；無法保證其他程式同時寫入時仍能保留名稱。 |
 | 失敗 | token、HTTP 或傳輸失敗會繼續下一項；寫入、close、清理或目錄權限失敗則停止整批。前端不自動重試或續傳；可手動「重試失敗項目」，過期須先重新分析。 |
 | 取消 | 取消選擇或拒絕權限不改走原生下載。停止、清空或替換結果不撤回已完成或已交給瀏覽器的檔案；未完成時可能留下空白檔案。 |
+| 逐項結果 | 卡片標示本組各項最近一次結果：未開始、進行中、已儲存、已中斷或失敗原因；原生模式只標「已交給瀏覽器」。失敗原因只分參照過期、傳輸錯誤、權限不足與寫入失敗，無法判斷時顯示通用訊息，不顯示路徑或底層錯誤。停止時等已開始的 close 結算，成功即算已儲存；未處理數等於已中斷加未開始。已中斷項目可能留下空白檔案，前端不自動刪除。「選取未處理項目」只改本組勾選，須手動啟動新批次並重新選資料夾。單檔下載或檢視確認失效的項目會從重選候選排除並更新數量，原批次摘要不改寫；預估到期或預覽失敗不影響候選，重新分析成功後清除失效標記。 |
 
 **手機驗收：** 在 Edge、Firefox 分別記錄系統、版本及安全環境。使用合成或授權內容，不記錄真實網址、憑證或本機路徑。
 
@@ -612,6 +701,47 @@ Stage 不改變公開錯誤；未提供時省略，無效值正規化為 `unknow
 {"event":"extraction_failed","request_id":"0123456789abcdef0123456789abcdef","platform":"instagram","outcome":"failed","duration_ms":12.5,"reason_code":"extraction_failed","failure_stage":"extractor_process_unclassified","extractor_diagnostic_source":"datajob_error","extractor_error_type":"http_error","extractor_exit_code":0,"extractor_http_statuses":[500]}
 ```
 
+### 離線擷取失敗摘要
+
+`scripts/summarize_extraction_failures.py` 從標準輸入讀取既有的無前綴 JSON 日誌，只統計 `extraction_failed` 事件，依 `platform`、`reason_code` 與 `failure_stage` 的固定白名單計數，並列出對應本指南段落的排查方向。它不連外、不寫檔，也不輸出任何輸入原文、request ID 或自由文字；白名單外的值一律歸入「（未知）」，缺漏或 null 為「（未提供）」。「未知或缺漏值」的階段合計另含服務已正規化的 `unknown`；明細仍分列 `unknown`、「（未知）」與「（未提供）」，每筆只計一次，`unknown` 也保留固定排查方向。格式錯誤的行只計入略過數；單行內容（不含換行）超過 16384 bytes 即整行略過，其後看似合法的尾段也不計。工具逐行讀取、分類後即丟棄，不保留原始行，只累加固定分類計數，因此記憶體用量不隨輸入筆數增加，可直接串接長時間範圍的日誌。
+
+```bash
+docker compose logs --no-log-prefix --since 1h app \
+  | uv run --locked python scripts/summarize_extraction_failures.py
+```
+
+零筆失敗不代表服務正常：日誌可能缺漏、已輪替或時間範圍不足，請同時核對「其他事件」與略過數。以下合成輸入可重跑，用來確認工具版本與輸出格式：
+
+```bash
+printf '%s\n' \
+  '{"event":"extraction_failed","platform":"instagram","outcome":"failed","duration_ms":12.5,"reason_code":"story_unavailable","failure_stage":"extractor_platform_error"}' \
+  '{"event":"extraction_failed","platform":"instagram","outcome":"failed","duration_ms":9.0,"reason_code":"story_unavailable","failure_stage":"extractor_platform_error"}' \
+  '{"event":"extraction_complete","platform":"x","outcome":"success","duration_ms":8.0,"item_count":2}' \
+  '{"event":"extraction_failed","platform":"x","outcome":"failed","duration_ms":4.0,"reason_code":"extraction_failed"}' \
+  'not-json' \
+  | uv run --locked python scripts/summarize_extraction_failures.py
+```
+
+預期輸出：
+
+```text
+擷取失敗摘要（只統計 extraction_failed 事件）
+擷取失敗事件：3
+其他事件：1
+略過：格式錯誤 1、超長 0
+未知或缺漏值：平台 0、原因 0、階段 1
+
+筆數  平台          原因                              階段
+   2  instagram     story_unavailable                 extractor_platform_error
+   1  x             extraction_failed                 （未提供）
+
+排查方向：
+- extraction_failed：無法細分的失敗；依同列的 failure_stage 排查。見 OPERATIONS.md#failure-stage
+- extractor_platform_error：已命中驗證、可見性或限流分類；依公開原因處理。見 OPERATIONS.md#instagram-story-extraction-diagnostics
+- story_unavailable：不細分過期、刪除或不可見；核對精確網址與帳號可見性。見 OPERATIONS.md#instagram-story-extraction-diagnostics
+- 未知或未提供的原因／階段沒有固定對照，請核對日誌來源與服務版本。
+```
+
 <a id="instagram-extractor-compatibility"></a>
 ## Instagram extractor 相容性排查
 
@@ -672,6 +802,60 @@ Cookie 檔案存在、同步、格式／權限檢查通過、瀏覽器可見或�
 
 替換映像同樣適用[重啟的影響](#既有部署與停止)。部署紀錄保存 source、image ID／digest、gate 結果與 rollback reference，不把單次版本紀錄寫入通用指南。
 
+### gallery-dl 新版檢查與雙版本對照
+
+新版通知、離線對照與部署分成三段，各自需要人工決定；前兩段都不會改動 pin、鎖檔、映像或執行中的服務。
+
+**1. 查詢新版。** `gallery-dl release check` 工作流程每週一及手動觸發時查詢 PyPI，把目前版本、適用且未撤回的最高穩定版與官方連結寫入 Actions 摘要。它只有讀取權限，不安裝候選，也不建立議題；GitHub 只在預設分支執行排程。本機可執行同一檢查，或用已下載的 PyPI simple JSON 離線核對：
+
+```bash
+uv run --locked --extra dev python scripts/check_gallery_release.py
+uv run --locked --extra dev python scripts/check_gallery_release.py --index-file '<index.json>'
+```
+
+每版至少要有一個適用檔案才會列入：套件名稱須為 gallery-dl、未撤回、允許 Python 3.12；wheel 還須符合 CPython 3.12 的直譯器、ABI 與平台標籤，來源發行檔則不看標籤。平台以執行檢查的主機為準，因此通知只代表該環境有可安裝的檔案，候選映像仍須另行驗證。
+
+退出碼 `0` 表示已完成比對（不論有無新版），`2` 表示逾時、連線失敗、格式無效或沒有任何適用版本。看到「無法確認」時應重試或直接查看官方頁面，不能當成已是最新版。摘要若提示目前版本不在適用清單，先確認是否已被上游撤回。
+
+**2. 離線對照。** 先閱讀目前版本與候選之間每一版的官方 release notes，留意 Instagram Post／Reel／Story、X 與授權變更，再指定精確穩定版本：
+
+```bash
+uv run --locked --extra dev python -m scripts.compare_gallery_versions \
+  --candidate '<version>' --output "${TMPDIR:-/tmp}/gallery-compare.json"
+```
+
+工具從 `HEAD` 匯出兩份暫存副本並各建 uv 環境，只在候選副本更新 pin、鎖檔與授權版本，結束後刪除；未提交的變更不列入比較。兩端執行的合成案例探針也取自報告所列的同一提交；修改 `scripts/gallery_case_probe.py` 後須先提交才會生效，提交內缺少探針時會直接停止。需要能連線 PyPI 下載套件，測試本身不連線平台、不讀 Cookie。兩端各執行 `verify_gallery_contract.py`、API 與診斷測試，再比較合成案例的平台、數量、順序、尺寸、檔名、選用來源及公開錯誤碼。
+
+| 退出碼 | 意義 | 處理 |
+| --- | --- | --- |
+| `0` | 離線結果相符 | 繼續第 3 段；仍不可直接部署 |
+| `1` | 有新回歸或語意差異 | 逐項判讀欄位差異；即使看似改善（例如新增影片長度）也須確認前端與契約可接受 |
+| `2` | 證據不足或無法比較 | 處理既有失敗、未執行項目、版本不符或無關依賴漂移後重跑 |
+
+- **改善仍須審閱。** 基準失敗而候選恢復的案例列在「改善」，但只要欄位有差異就回傳 `1`。例如基準只取得一張圖、候選取得預期的兩張，首圖寬度卻從 1600 降至 640：
+
+  ```text
+  ### 改善（1）
+
+  - `case:x-mixed`（含語意差異，須人工審閱）
+    - `count`：`1` → `2`
+    - `items[1].width`：`1600` → `640`
+  ```
+
+  JSON 報告同時記錄 `"decision": "incompatible"` 與 `"deployable": false`。只有測試由失敗轉為通過、案例語意完全相同時，才可能得到 `0`。
+- **未執行的案例。** 合成回應只接受 `ROUTES` 列出的 HTTPS 主機、方法、路徑與 GraphQL 操作。套件發出其他請求時不會連外，該案例列為「未執行」；登入與 429 案例也一樣。先核對上游端點變更，再補上路由與合成內容並提交，不可放寬成萬用比對。
+- **排查子程序失敗。** 錯誤只顯示階段、固定原因（逾時、無法啟動、失敗與退出碼、輸出格式無效），不引用原始輸出。需要細節時，在另外的暫存 worktree 手動執行該階段的指令；輸出可能含憑證、媒體網址或 DataJob，只在本機檢視，不要貼到議題、日誌或報告。
+- 真實套件案例只替換 HTTP 回應；靜態 fixture 只驗證本專案正規化。X 登入後的交易識別碼由平台網頁腳本推導，不在涵蓋範圍，也無法證明真實平台可用。
+- 報告只含檢查名稱與正規化欄位，來源網址以雜湊表示。工具沒有候選映像的證據，因此部署結論固定為「不可部署」。
+
+**3. 升級與候選映像。** 取得升級授權後才修改工作區，並完成下列清單：
+
+- [ ] 同步 `pyproject.toml`、`uv lock` 產生的 `uv.lock`、`LICENSES/gallery-dl.txt` 的版本與 release 連結；確認授權條款未變。
+- [ ] 以唯一 tag 建置候選映像，記錄 image ID；在該映像核對 `gallery-dl --version`、`/healthz` 與執行限制。
+- [ ] 對同一 image ID 執行 `uv run --locked --extra dev python scripts/security_gate.py --image '<candidate-image>'`，退出碼須為 `0`。
+- [ ] 視需要由擁有者以自有內容執行[人工 smoke 驗證](#人工-smoke-驗證)。
+- [ ] 記錄回退點：先前的 pin、`uv.lock`、授權檔與已驗證映像的 image ID／digest。回退時四者一併還原，並依上節步驟 4 重新啟動。
+
 ### Alpine runtime 修補與版本核對
 
 Dockerfile 固定 Python 基底映像 digest、Alpine 3.24、FFmpeg `8.1.3-r0`、PCRE2 及以下 APK 版本：
@@ -702,6 +886,65 @@ uv run python scripts/security_gate.py --image '<candidate-image>'
 ```bash
 uv run --locked --extra dev pytest -q tests/test_readme.py tests/test_operations_docs.py tests/test_manual_smoke.py tests/test_mcp_smoke.py
 ```
+
+## 媒體資源基準
+
+`scripts/benchmark_media_resources.py` 在本機以合成負載量測前端操作耗時與服務程序成本，用於重構前後同機對照。它只啟動 `tests/integration/benchmark_server.py`（正式 app factory 加合成 extractor 與媒體來源），不連線任何平台、不讀 Cookie，也不調整正式服務參數或新增常駐監控。量測伺服器只放寬限流時間窗與 token 容量，讓同一程序可連續跑完所有樣本。
+
+前置條件：
+
+- Linux（以 `/proc` 取樣服務程序），可用的 repository checkout 與 dev 相依套件。
+- 以專案鎖定的 CLI 安裝 Chromium：`uv run --locked --extra dev playwright install chromium`。
+- 量測期間避免其他高負載工作；基準與候選須在同一主機、同一執行環境下執行。
+
+| 案例 | 負載 | 主要數值 |
+| --- | --- | --- |
+| `first_preview` | 單篇十張圖 | 送出至首張預覽可見、全部預覽完成 |
+| `story_list` | 二十則 Story 清單 | 同上 |
+| `group_switch` | 批次五組、各十張圖 | 全部預覽完成、依序切到每組的定位耗時（減少動態效果） |
+| `video_stream` | 128 MiB 分段產生的影片 | 資料夾下載串流到只計數的接收端，耗時與實際位元組數 |
+| `analyze_clear` | 分析後立即清空，三十輪 | 每輪清空後固定等待兩秒的常駐記憶體、仍在途的請求與下載租約 |
+
+每個案例使用獨立伺服器程序，先預熱一輪，再取五輪有效樣本。每輪另記服務 CPU 時間（起迄累計差）與每 100 ms 取樣的峰值常駐記憶體。執行單一案例：
+
+```bash
+uv run --locked --extra dev python scripts/benchmark_media_resources.py run \
+  --case first_preview --output "${TMPDIR:-/tmp}/sns-media-benchmarks/baseline.json"
+```
+
+`--case` 可重複指定，或用 `--case all` 依序執行五案（`analyze_clear` 單案約需七分鐘）。報告只含環境摘要（主機名稱只記雜湊）、修訂版、負載參數、各輪原始數值與中位數，不含 token、網址或伺服器日誌。請求數、預覽數、傳輸位元組數不符，或取樣不足，都視為無效樣本：工具以非零狀態結束且不寫出報告。中途按 Ctrl-C 或收到終止訊號時，會停止伺服器與瀏覽器並刪除暫存目錄，同樣不寫出報告。
+
+### 比較與複測
+
+```bash
+uv run --locked --extra dev python scripts/benchmark_media_resources.py compare \
+  "${TMPDIR:-/tmp}/sns-media-benchmarks/baseline.json" \
+  "${TMPDIR:-/tmp}/sns-media-benchmarks/candidate.json"
+```
+
+比較前會逐份核對報告，雙方共同缺漏也不算相符。可比較的報告須具備：
+
+- 至少一個已知案例、下列環境欄位，以及預熱 1 輪、樣本 5 筆的取樣設定。以 `--samples` 或 `--warmup` 改變次數的報告只供除錯，不能比較。
+- 每案負載參數與目前工具一致，並有五筆樣本；每筆都有 CPU 時間、峰值常駐記憶體與該案耗時，數值須有限且非負。
+- `video_stream` 每筆實際傳輸量等於宣告的影片大小；`analyze_clear` 每筆有完整三十輪的常駐記憶體、未釋放請求與租約，且摘要與各輪相符。
+
+只含單一案例的兩份報告可以互相比較，不要求其餘四案。
+
+比較一律由各輪原始數值重算中位數，逐項列出「基準 → 候選（差異百分比）」。退出碼：`0` 全部可比較且無待複測項，`1` 有待複測項，`2` 有無法比較的項目或報告檔無法讀取（與待複測並存時為 `2`）。
+
+- **無法比較**：環境欄位（作業系統、核心、架構、Python、CPU 數、主機雜湊、Chromium、Playwright）或取樣設定缺少或不符時，全部案例都不比較；負載參數、樣本數、傳輸量或清空輪次不符時該案例不比較；任一輪缺少某指標時該指標不比較。輸出會指出是基準或候選、第幾筆樣本與原因，請重新量測，不要補填數值。這些情況都不輸出改善比例。只有修訂版與服務版本允許不同，因為它們是要對照的對象。
+- **待複測**：耗時、CPU 時間或峰值常駐記憶體的中位數增加超過 20% 時標記「待複測」，例如首張預覽從 500 增為 650 毫秒會顯示 `+30.0%`。基準為零時只列絕對差。
+- **未釋放工作**：`analyze_clear` 的未釋放請求與租約只列絕對數，候選任一輪大於零即標記待複測，不以百分比表示。
+
+標記待複測時，先在同一主機重跑基準與候選各一次（建議交錯執行），兩次都超過門檻才視為回歸。比較結果只作為後續調整依據，工具不會自動修改正式併發、預覽或限流設定。
+
+量測限制：
+
+- CPU 時間來自 `/proc` 的累計 tick，解析度通常為 10 ms；短案例（如 `first_preview`）的 CPU 差異容易落在雜訊內，應搭配多輪原始數值判讀。
+- 常駐記憶體每 100 ms 取樣一次，短於取樣間隔的峰值可能漏記；每輪起迄另補一次讀值。
+- 瀏覽器耗時在頁面內以 `performance.now()` 計時，切組以 `requestAnimationFrame` 輪詢定位，解析度約一個畫面更新週期。
+- `analyze_clear` 的服務程序在各輪之間保留尚未過期的 token，後段樣本的常駐記憶體可能略高；比較時兩邊條件相同。
+- 合成負載不含真實平台延遲與網路變化，不代表實際使用速度。
 
 <a id="owner-controlled-manual-smoke-tests"></a>
 ## 人工 smoke 驗證

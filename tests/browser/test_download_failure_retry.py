@@ -57,7 +57,11 @@ def test_folder_retry_only_reprocesses_transfer_failure(page: Page, base_url: st
     expect(failures.locator("li")).to_have_count(1)
     expect(failures).to_contain_text("項目 02")
     expect(failures).to_contain_text("media-1.jpg")
+    expect(failures).to_contain_text("傳輸錯誤，可重試")
     expect(failures).not_to_contain_text("media-2.jpg")
+    expect(page.locator(".media-card .download-state")).to_have_text(
+        ["選取下載：已儲存", "選取下載失敗：傳輸錯誤", "選取下載：已中斷"]
+    )
     requests.clear()
     page.evaluate(
         "() => { window.pickerCount = 0; const pick = window.showDirectoryPicker;"
@@ -154,6 +158,9 @@ def test_native_retry_excludes_started_and_expired_items(page: Page, base_url: s
     expect(failures.locator("li").nth(1)).to_contain_text("重新分析")
     expect(failures).not_to_contain_text("media-0.jpg")
     expect(failures).not_to_contain_text("已儲存")
+    expect(page.locator(".media-card .download-state")).to_have_text(
+        ["選取下載：已交給瀏覽器", "選取下載失敗：傳輸錯誤", "選取下載失敗：下載參照已過期"]
+    )
     retry = page.get_by_role("button", name=RETRY, exact=True)
     expect(retry).to_contain_text("（1）")
     requests.clear()

@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import BaseModel, Field, HttpUrl, PrivateAttr
 
 Platform = Literal["instagram", "x"]
 MediaType = Literal["image", "video"]
@@ -33,6 +33,13 @@ class ExtractionResponse(BaseModel):
     description: str | None = None
     unavailable_media_count: int = Field(default=0, ge=0)
     media: list[MediaItem]
+    # 私有屬性不進入 JSON、OpenAPI 或 MCP；只保存 token store 單調時鐘上的最早期限。
+    _media_expires_at: float | None = PrivateAttr(default=None)
+
+    @property
+    def media_expires_at(self) -> float | None:
+        """回傳本組核發參照最早到期的單調時間；測試替身或舊服務未設定時為 None。"""
+        return self._media_expires_at
 
 
 class ErrorResponse(BaseModel):

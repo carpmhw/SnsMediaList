@@ -978,7 +978,9 @@ def test_story_user_lookup_failure_displays_generic_safe_message(page: Page, bas
     page.goto(base_url)
     page.fill("#post-url", STORY_URL)
     page.click("#analyze-button")
-    expect(page.locator("#status")).to_have_text("目前無法分析此內容。")
+    expect(page.locator("#status")).to_have_text(
+        "目前無法分析此內容。請確認網址可正常開啟，稍後再重試。"
+    )
     expect(page.locator("body")).not_to_contain_text(raw_message)
     expect(page.locator("#status")).not_to_contain_text("已過期")
 
@@ -1024,7 +1026,8 @@ def test_platform_authentication_error_is_operator_actionable(page: Page, base_u
     page.click("#analyze-button")
 
     expect(page.locator("#status")).to_contain_text("平台驗證工作階段無法使用")
-    expect(page.locator("#status")).to_contain_text("請由服務管理者檢查或更新登入 Cookie")
+    expect(page.locator("#status")).to_contain_text("請服務管理者核對平台登入設定")
+    expect(page.locator("#status")).to_contain_text("本頁不需要也不接受 Cookie")
     expect(page.locator("#status")).not_to_contain_text("secret account and cookie path")
 
 

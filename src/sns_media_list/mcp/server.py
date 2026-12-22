@@ -49,8 +49,11 @@ def create_mcp_server(
     tool = Tool(
         name="extract_media",
         description=(
-            "分析一個支援的 Instagram／X 單篇或 Instagram 帳號當下 Story 清單 URL"
-            "（最多 20 則），回傳 metadata 與短效媒體連結。"
+            "分析一個網址並回傳媒體清單，每次只接受一個網址。"
+            "支援 Instagram 貼文、Reel、單則 Story、帳號當下 Story 清單與 X 單篇狀態的 HTTPS 網址。"
+            "Story 清單最多 20 則，依管理者設定可能更低；超量時整次失敗，不回傳部分結果。"
+            "結果含檔名、類型、尺寸等 metadata 與短效的預覽／下載連結，連結失效後須重新擷取。"
+            "以 / 開頭的相對連結須接在已知且可信的服務入口之後，不可猜測主機。"
         ),
         input_schema=McpExtractionInput.model_json_schema(),
         output_schema=McpExtractionResult.model_json_schema(),

@@ -57,7 +57,7 @@ SNS Media List 是低併發、自架式媒體整理、預覽與下載工具，�
 | `security/tokens.py` | 有容量、TTL 與用途限制的記憶體 token store |
 | `services/thumbnail.py`、`services/thumbnail_cache.py` | 受限縮圖生成、快取與併發協調 |
 | `models.py`、`errors.py`、`logging_config.py` | 公開／私有資料模型、錯誤契約與安全日誌 |
-| `static/` | `app.js` 管理佇列、預覽與下載；`viewer.js` 管理檢視器、共享選取與可取消預檢；`bookmarklet.js` 產生書籤碼並解析 `#source=` |
+| `static/` | `app.js` 為唯一入口，負責事件註冊、群組建立與替換、共享選取、期限提示及各模組組裝；`analysis-queue.js` 管理批次循序、停止、失敗插回與分析世代；`downloads.js` 管理預檢、原生交接、選取批次、重選與停止；`folder-writer.js` 管理資料夾避名、逐段寫入與 close；`preview.js` 管理全頁單一預覽排程與重試；`viewer.js` 管理檢視器、共享選取與可取消預檢；`bookmarklet.js` 產生書籤碼並解析 `#source=` |
 
 主要流程：`POST /api/extractions` → URL 驗證 → extractor → 正規化 → token 核發 → 前端透過 `/api/media/{token}/preview` 或 `/api/media/{token}/download` 取得媒體，檢視器以同一 download token 呼叫 `/api/media/{token}/view`。下載與檢視另有 `HEAD` 預檢；`GET /healthz` 不應存取外部平台。
 
@@ -98,7 +98,7 @@ uv sync --locked --extra dev
 uv run --locked --extra dev uvicorn sns_media_list.app:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
-內部 extractor proxy 使用 `127.0.0.1:8765`，避免連接埠衝突。後端沿用依賴注入與分層，網路政策放 `network/`，格式相容性放 `extractor/`。前端直接修改 `src/sns_media_list/static/`，無需打包；保留繁體中文、鍵盤操作、請求取消與過期結果防護。
+內部 extractor proxy 使用 `127.0.0.1:8765`，避免連接埠衝突。後端沿用依賴注入與分層，網路政策放 `network/`，格式相容性放 `extractor/`。前端直接修改 `src/sns_media_list/static/`，無需打包；保留繁體中文、鍵盤操作、請求取消與過期結果防護。子模組以同目錄相對路徑匯入，不反向匯入 `app.js`，入口所需的畫面更新以工廠函式回呼注入；新增靜態檔會由 `pyproject.toml` 的 package-data 一併打包，發佈或回退時入口與相依模組須成套替換。
 
 - **可區分的可存取名稱：** 批次結果中重複出現的控制項（檢視、下載、複製檔名、重新分析、來源連結、選取操作區等）在 `aria-label` 帶入項目序號與群組編號，例如 `下載項目 01，第 2 組`；新增同類控制項時沿用相同格式。
 - **焦點管理：** 驗證失敗時把焦點移回錯誤欄位，並以 `aria-describedby` 關聯提示；重新分析、預覽失敗與替換結果後保留或恢復合理的鍵盤定位。開頁或書籤帶入來源時不自動聚焦。
@@ -121,7 +121,7 @@ uv run --locked --extra dev uvicorn sns_media_list.app:create_app --factory --ho
 | API、錯誤、限流、串流生命週期與原始檢視 | `tests/api/` |
 | 本機真實 HTTP 串流、下載、檢視、連線中斷與獨立 Uvicorn 日誌 | `tests/integration/` |
 | MCP transport、限流、公開結果與日誌 | `tests/api/test_mcp.py`、`tests/integration/test_mcp.py`、`tests/integration/test_mcp_diagnostics.py` |
-| 前端互動、選取／資料夾下載、檢視器、書籤工具與批次 queue | `tests/browser/` |
+| 前端互動、選取／資料夾下載、檢視器、書籤工具與批次 queue | `tests/browser/`；模組相依方向與打包見 `tests/test_static_modules.py` |
 | Docker／Compose／Nginx 契約 | `tests/container/` |
 | README、操作指南與人工／MCP smoke 工具 | `tests/test_readme.py`、`tests/test_operations_docs.py`、`tests/test_manual_smoke.py`、`tests/test_mcp_smoke.py` |
 
@@ -156,7 +156,7 @@ Extractor 診斷變更另驗證 `tests/unit/test_errors.py`、`tests/unit/test_l
 
 - **容器驗證：** 保留獨立 Compose project、動態連接埠與專用映像標籤，不替換現有服務。測試映像通過不能代替候選映像驗證。
 - **相依套件或映像升級：** 保留精確 pin、映像 digest 與授權聲明。依[升級與 rollback](OPERATIONS.md#升級與-rollback)對候選映像執行 `uv run --locked --extra dev python scripts/security_gate.py --image <candidate-image>`。
-- **gallery-dl：** 同步 `pyproject.toml`、`uv lock` 產生的 `uv.lock`、`LICENSES/gallery-dl.txt` 的版本與 release 連結。依官方 release notes 核對 Story／Post／Reel 相容性，維運說明不寫死版本，再執行 `verify_gallery_contract.py`。
+- **gallery-dl：** 同步 `pyproject.toml`、`uv lock` 產生的 `uv.lock`、`LICENSES/gallery-dl.txt` 的版本與 release 連結。依官方 release notes 核對 Story／Post／Reel 相容性，維運說明不寫死版本，先依 `OPERATIONS.md`「gallery-dl 新版檢查與雙版本對照」執行 `compare_gallery_versions`，升級後再執行 `verify_gallery_contract.py`。
 - **Dockerfile APK 修補：** 同步 `OPERATIONS.md`「Alpine runtime 修補與版本核對」、`tests/container/test_container.py` 與 `tests/test_operations_docs.py` 的 pin 清單。
 - **真實平台：** 依 `OPERATIONS.md` 人工驗收；短效的精確 Story 為選用案例，不作為 CI 或發佈門檻。
 

@@ -326,3 +326,35 @@ def test_inserted_retry_group_keeps_bar_on_same_group(page: Page, base_url: str)
     expect(page.locator(".result-group").nth(1).locator(".selection-summary")).to_have_text(
         "0 / 2 已選取"
     )
+
+
+def test_pending_reanalysis_blocks_only_its_quick_bar_group(page: Page, base_url: str) -> None:
+    """第一組提前重新分析未回應時，固定列點擊與鍵盤都不啟動下載；第二組仍可下載。"""
+    from tests.browser import test_media_expiry as expiry
+
+    requests = expiry.open_results(page, base_url, {FIRST_URL: "30", SECOND_URL: None})
+    groups = page.locator(".result-group")
+    first = groups.nth(0)
+    first.get_by_role("button", name="全選", exact=True).click()
+    expiry.answer_dialogs(page, accept=True)
+    held: list[Route] = []
+    page.route("**/api/extractions", lambda route: held.append(route), times=1)
+    first.get_by_role("button", name="重新分析此項，第 1 組", exact=True).click()
+    page.wait_for_function("document.querySelector('.group-status').textContent.includes('正在')")
+    bar = quick_bar(page)
+    expect(bar).to_contain_text("第 1 組")
+    download = bar.get_by_role("button", name="下載已選項目，第 1 組", exact=True)
+    expect(download).to_have_attribute("aria-disabled", "true")
+    download.click(force=True)
+    download.focus()
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(200)
+    assert requests == []
+    second = groups.nth(1)
+    second.scroll_into_view_if_needed()
+    second.get_by_role("button", name="全選", exact=True).click()
+    second.get_by_role("button", name="下載選取項目", exact=True).click()
+    expect(second.locator(".download-summary")).to_contain_text("1 個下載已開始")
+    assert requests == ["HEAD:media"]
+    held[0].fulfill(status=503, json={"code": "local_rate_limited"})
+    expect(first.get_by_role("button", name="下載選取項目", exact=True)).to_be_enabled()

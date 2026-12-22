@@ -80,7 +80,7 @@ def test_non_hover_metadata_is_visible_before_any_card_interaction(
 def test_hover_and_keyboard_metadata_reveal_stays_unchanged(
     engine_page: Page, base_url: str
 ) -> None:
-    """桌面保持hover與focus揭露，離開卡片後仍恢復原有隱藏狀態。"""
+    """桌面以滑鼠停留或鍵盤導覽顯示明細，離開卡片後恢復隱藏。"""
     page = engine_page
     page.set_viewport_size({"width": 1280, "height": 900})
     viewer_workflow.open_results(page, base_url)
@@ -95,7 +95,34 @@ def test_hover_and_keyboard_metadata_reveal_stays_unchanged(
     expect(metadata).to_have_css("opacity", "1")
     page.mouse.move(0, 0)
     expect(metadata).to_have_css("opacity", "0")
-    card.locator(".media-selection").focus()
+    selection = card.locator(".media-selection")
+    selection.focus()
+    page.keyboard.press("Shift+Tab")
+    page.keyboard.press("Tab")
+    expect(selection).to_be_focused()
     expect(metadata).to_have_css("opacity", "1")
     page.locator("#post-url").focus()
     expect(metadata).to_have_css("opacity", "0")
+
+
+@pytest.mark.parametrize("engine_page", ["chromium", "firefox"], indirect=True)
+def test_metadata_after_viewer_close(engine_page: Page, base_url: str) -> None:
+    """關閉後保留檢視按鈕焦點，滑鼠移出收起明細，鍵盤返回則繼續顯示。"""
+    page = engine_page
+    viewer_workflow.open_results(page, base_url)
+    card = page.locator(".media-card").first
+    view = card.get_by_role("button", name="檢視項目 01，第 1 組")
+    metadata = card.locator(".media-metadata")
+    view.hover()
+    expect(metadata).to_have_css("opacity", "1")
+    view.click()
+    page.locator("#viewer-close").click()
+    page.mouse.move(0, 0)
+    expect(view).to_be_focused()
+    expect(metadata).to_have_css("opacity", "0")
+
+    page.keyboard.press("Enter")
+    expect(page.get_by_role("dialog")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(view).to_be_focused()
+    expect(metadata).to_have_css("opacity", "1")

@@ -1,22 +1,31 @@
 """MCP 正式路由、app-local factory 與 parent lifespan 的契約測試。"""
 
 import asyncio
+import json
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import httpx
 import pytest
+from mcp import Client
 from starlette.applications import Starlette
 
+from sns_media_list.api.limits import RequestLimiter
 from sns_media_list.app import create_app
 from sns_media_list.config import Settings
+from sns_media_list.errors import AppError
 from sns_media_list.network.connect_proxy import ConnectProxy
 from sns_media_list.services.extraction_coordinator import ExtractionCoordinator
-from tests.mcp_helpers import X_URL, make_service
+from tests.mcp_helpers import X_URL, FakeExtractor, make_service
 
 if TYPE_CHECKING:
     from sns_media_list.mcp.server import McpRuntime
+
+
+PROJECT_ROOT = Path(__file__).parents[2]
 
 
 class FakeProxy:
@@ -232,3 +241,124 @@ async def test_parent_mcp_boundary_rejects_before_sdk_start(
     assert response.headers["referrer-policy"] == "no-referrer"
     assert "SENSITIVE" not in response.text
     assert extractor.calls == 0
+
+
+def make_tool_client(mode: str = "2026-07-28", error: Exception | None = None) -> Client:
+    """以正式 server factory 建立 SDK client，擷取端可注入合成例外。"""
+    from sns_media_list.mcp.server import create_mcp_server
+
+    service, _ = make_service(extractor=FakeExtractor(error=error))
+    limiter = RequestLimiter(max_extractions=1, max_downloads=1)
+    server = create_mcp_server(
+        ExtractionCoordinator(service, limiter=limiter), settings=Settings(mcp_enabled=True)
+    )
+    return Client(server, mode=mode, cache=None)
+
+
+@pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
+async def test_tool_list_keeps_the_published_contract(mode: str) -> None:
+    """只列一個工具，名稱與輸入／輸出 schema 和既有固定樣本完全相同。"""
+    contract = json.loads(
+        (PROJECT_ROOT / "tests/fixtures/mcp/extract-media-contract.json").read_text("utf-8")
+    )
+    async with make_tool_client(mode) as client:
+        (tool,) = (await client.list_tools()).tools
+    assert {
+        "name": tool.name,
+        "input_schema": tool.input_schema,
+        "output_schema": tool.output_schema,
+    } == contract
+
+
+async def test_tool_description_states_scope_and_link_conditions() -> None:
+    """描述交代支援目標、單一網址、清單上限、短效連結與相對路徑條件，不承諾固定期限。"""
+    async with make_tool_client() as client:
+        (tool,) = (await client.list_tools()).tools
+    description = tool.description or ""
+    for text in (
+        "一個網址",
+        "Instagram 貼文",
+        "Reel",
+        "單則 Story",
+        "帳號當下 Story 清單",
+        "X 單篇狀態",
+        "最多 20 則",
+        "依管理者設定可能更低",
+        "不回傳部分結果",
+        "短效",
+        "重新擷取",
+        "可信的服務入口",
+    ):
+        assert text in description, text
+    assert re.search(r"\d+\s*(?:秒|分鐘|小時)", description) is None
+
+
+ERROR_GUIDANCE = {
+    "invalid_url": ("HTTPS",),
+    "unsupported_url": ("Reel", "單則 Story", "帳號當下 Story 清單", "X 單篇狀態"),
+    "post_unavailable": ("確認網址",),
+    "story_auth_required": ("聯絡服務管理者",),
+    "story_unavailable": ("確認",),
+    "platform_authentication_failed": ("服務管理者", "核對平台登入設定", "不接受 Cookie"),
+    "local_rate_limited": ("分析請求額度或同時處理數已達上限", "稍候"),
+    "upstream_rate_limited": ("來源平台", "過幾分鐘再重試"),
+    "extraction_timeout": ("稍後再試",),
+    "extraction_failed": ("確認網址", "稍後再試"),
+    "no_media": ("請改用",),
+    "extraction_limit_exceeded": ("最高 20 項", "Story 清單", "單則連結", "單篇", "服務管理者"),
+    "capacity_exceeded": ("連結到期釋放",),
+    "unsafe_destination": ("聯絡服務管理者",),
+}
+
+
+@pytest.mark.parametrize("code", ERROR_GUIDANCE)
+async def test_error_messages_give_a_next_step_within_the_same_contract(code: str) -> None:
+    """每個公開碼都有對應下一步；錯誤仍只有文字 JSON 的 code、message，沒有成功結果。"""
+    error = AppError(code, "SENSITIVE", failure_stage="extractor_io")
+    async with make_tool_client(error=error) as client:
+        result = await client.call_tool("extract_media", {"url": X_URL})
+    assert result.is_error is True
+    assert result.structured_content is None
+    (content,) = result.content
+    payload = json.loads(content.text)
+    assert set(payload) == {"code", "message"}
+    assert payload["code"] == code
+    for text in ERROR_GUIDANCE[code]:
+        assert text in payload["message"], text
+    assert "SENSITIVE" not in result.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    ("arguments", "error", "code"),
+    [
+        ({"url": ""}, None, "invalid_request"),
+        ({"url": X_URL}, RuntimeError("SENSITIVE"), "extraction_failed"),
+        ({"url": X_URL}, AppError("SENSITIVE_CODE", "SENSITIVE"), "extraction_failed"),
+    ],
+    ids=["invalid-input", "unknown-exception", "unknown-code"],
+)
+async def test_unmapped_failures_keep_code_and_fields(
+    arguments: dict[str, object], error: Exception | None, code: str
+) -> None:
+    """無效輸入、未知例外與未知公開碼維持原分類、isError 與欄位集合。"""
+    async with make_tool_client(error=error) as client:
+        result = await client.call_tool("extract_media", arguments)
+    payload = json.loads(result.content[0].text)
+    assert result.is_error is True and result.structured_content is None
+    assert set(payload) == {"code", "message"} and payload["code"] == code
+    assert "SENSITIVE" not in result.model_dump_json()
+
+
+def test_shared_guidance_matches_web_messages() -> None:
+    """限流、認證、容量與超量的關鍵用語和網頁固定指引一致，避免兩個入口給不同建議。"""
+    from sns_media_list.mcp.tools import _PUBLIC_MESSAGES
+
+    script = (PROJECT_ROOT / "src/sns_media_list/static/app.js").read_text(encoding="utf-8")
+    for code, phrase in {
+        "local_rate_limited": "分析請求額度或同時處理數已達上限",
+        "upstream_rate_limited": "過幾分鐘再重試",
+        "platform_authentication_failed": "核對平台登入設定",
+        "capacity_exceeded": "連結到期釋放",
+        "extraction_limit_exceeded": "單則連結",
+    }.items():
+        assert phrase in _PUBLIC_MESSAGES[code] and phrase in script, code

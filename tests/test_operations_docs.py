@@ -1,9 +1,19 @@
 """Documentation contract tests for the Traditional Chinese operations guide."""
 
+import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
+
+from sns_media_list.api.limits import RequestLimiter
+from sns_media_list.config import Settings
+from sns_media_list.mcp.tools import execute_tool
+from sns_media_list.services.extraction_coordinator import ExtractionCoordinator
+from sns_media_list.url_validation import ValidatedExtractionTarget
+from tests.mcp_helpers import X_URL, FakeExtractor, make_service
 
 PROJECT_ROOT = Path(__file__).parents[1]
 
@@ -119,6 +129,10 @@ def test_folder_download_guidance_preserves_browser_and_stream_boundaries() -> N
         "GET",
         "close",
         "空白",
+        "已中斷",
+        "未處理數等於已中斷加未開始",
+        "不自動刪除",
+        "單檔下載或檢視確認失效的項目會從重選候選排除",
         "不覆寫",
         "權限",
         "取消",
@@ -510,3 +524,231 @@ def test_operations_guide_keeps_batch_ui_within_existing_limits() -> None:
         "不代表瀏覽器或 OS 已完成檔案保存",
     ):
         assert required_text in guide
+
+
+def test_operations_documents_media_ttl_header_estimate_and_proxy() -> None:
+    """操作指南說明剩餘秒數標頭的單位、估算限制與代理相容性。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("### 擷取與短效 token")[2].partition("\n### ")[0]
+    for text in (
+        "X-SNS-Media-TTL-Seconds",
+        "整秒",
+        "向下取整",
+        "0–3600",
+        "預估",
+        "重啟",
+        "CDN",
+        "移除",
+        "不刷新",
+        "MCP",
+    ):
+        assert text in section, text
+
+
+def test_offline_failure_summary_example_reproduces_documented_output() -> None:
+    """操作指南的合成輸入範例實際執行後，輸出須與文件中的預期結果完全一致。"""
+    import subprocess
+    import sys
+
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("### 離線擷取失敗摘要")[2].partition("\n## ")[0]
+    assert "docker compose logs --no-log-prefix" in section
+    assert "scripts/summarize_extraction_failures.py" in section
+    assert "不代表服務正常" in section
+    for text in (
+        "逐行",
+        "不保留原始行",
+        "不隨輸入筆數增加",
+        "不含換行",
+        "服務已正規化的 `unknown`",
+    ):
+        assert text in section, text
+    command = re.search(r"```bash\n(printf .*?)\n```", section, re.DOTALL)
+    expected = re.search(r"```text\n(.*?)```", section, re.DOTALL)
+    assert command is not None and expected is not None
+    lines = re.findall(r"^\s*'([^']*)'", command.group(1), re.MULTILINE)
+    assert len(lines) == 5
+    result = subprocess.run(
+        [sys.executable, str(PROJECT_ROOT / "scripts/summarize_extraction_failures.py")],
+        input=("\n".join(lines) + "\n").encode(),
+        capture_output=True,
+        check=True,
+    )
+    assert result.stdout.decode() == expected.group(1)
+    assert result.stderr == b""
+
+
+def test_media_benchmark_section_documents_prerequisites_and_command() -> None:
+    """媒體資源基準段落須列出前置條件、五個案例與可直接執行的單案指令。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("## 媒體資源基準")[2].partition("\n## ")[0]
+    for text in (
+        "Linux",
+        "playwright install chromium",
+        "同一主機",
+        "先預熱一輪，再取五輪有效樣本",
+        "不寫出報告",
+        "不含 token",
+        "不調整正式服務參數",
+    ):
+        assert text in section, text
+    for case in ("first_preview", "story_list", "group_switch", "video_stream", "analyze_clear"):
+        assert f"`{case}`" in section, case
+    assert "scripts/benchmark_media_resources.py run" in section
+    assert "--case first_preview --output" in section
+
+
+def test_media_benchmark_comparison_documents_retest_and_limits() -> None:
+    """比較段落須說明退出碼、無法比較條件、20% 待複測門檻、同機複測與量測限制。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("### 比較與複測")[2].partition("\n## ")[0]
+    for text in (
+        "scripts/benchmark_media_resources.py compare",
+        "`0`",
+        "`1`",
+        "`2`",
+        "無法比較",
+        "超過 20%",
+        "+30.0%",
+        "只列絕對差",
+        "同一主機重跑",
+        "預熱 1 輪、樣本 5 筆",
+        "不要補填數值",
+        "不要求其餘四案",
+        "不會自動修改正式併發",
+        "10 ms",
+        "100 ms",
+    ):
+        assert text in section, text
+
+
+def test_operations_guide_documents_gallery_upgrade_validation() -> None:
+    """升級說明涵蓋查詢、對照、候選映像與回退，且所列指令與工具實際介面一致。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("### gallery-dl 新版檢查與雙版本對照")[2].partition("\n### ")[0]
+    for required_text in (
+        "scripts/check_gallery_release.py",
+        "--index-file",
+        "無法確認",
+        "scripts.compare_gallery_versions",
+        "--candidate",
+        "release notes",
+        "LICENSES/gallery-dl.txt",
+        "image ID",
+        "scripts/security_gate.py --image",
+        "回退",
+        "不可部署",
+        "ABI 與平台標籤",
+        "須先提交才會生效",
+        "未執行",
+        "改善仍須審閱",
+        '"decision": "incompatible"',
+        "退出碼",
+        "不要貼到議題",
+    ):
+        assert required_text in section
+    for script, options in (
+        ("check_gallery_release.py", ("--index-file",)),
+        ("compare_gallery_versions.py", ("--candidate", "--output")),
+        ("security_gate.py", ("--image",)),
+    ):
+        source = (PROJECT_ROOT / "scripts" / script).read_text(encoding="utf-8")
+        assert all(f'"{option}"' in source for option in options)
+
+
+def load_client_example() -> tuple[dict[str, Any], dict[str, Any]]:
+    """取出操作指南的 Client 範例程式與合成結果，確保文件內容可直接執行。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("### Client 端解讀結果")[2].partition("\n### ")[0]
+    code = re.search(r"```python\n(.*?)```", section, re.DOTALL)
+    sample = re.search(r"```json\n(.*?)```", section, re.DOTALL)
+    assert code is not None and sample is not None
+    namespace: dict[str, Any] = {}
+    exec(compile(code.group(1), "OPERATIONS.md", "exec"), namespace)
+    return namespace, json.loads(sample.group(1))
+
+
+def tool_result(payload: dict[str, Any], *, is_error: bool = False) -> SimpleNamespace:
+    """建立與 SDK 結果相同介面的最小物件。"""
+    text = json.dumps(payload, ensure_ascii=False)
+    return SimpleNamespace(is_error=is_error, content=[SimpleNamespace(text=text)])
+
+
+def test_client_example_summarizes_mixed_media_without_links() -> None:
+    """混合媒體範例得到圖片一、影片一、可下載二、不可用一，保留原序且不含連結。"""
+    namespace, sample = load_client_example()
+    summary = namespace["summarize"](tool_result(sample))
+    assert summary == {
+        "image": 1,
+        "video": 1,
+        "downloadable": 2,
+        "unavailable": 1,
+        "without_preview": 2,
+        "order": ["image", "video"],
+    }
+    assert "/api/media/" not in json.dumps(summary)
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    assert json.dumps(summary) in guide
+    error = tool_result({"code": "extraction_limit_exceeded", "message": "x"}, is_error=True)
+    assert namespace["summarize"](error) == {"error": "extraction_limit_exceeded"}
+
+
+def test_client_example_resolves_only_trusted_links() -> None:
+    """相對連結須明確提供服務入口，絕對連結原樣沿用，不從其他來源推導主機。"""
+    resolve = load_client_example()[0]["resolve_link"]
+    path = "/api/media/example/download"
+    assert resolve(path, "http://127.0.0.1:8000") == f"http://127.0.0.1:8000{path}"
+    assert resolve(path, "http://127.0.0.1:8000/") == f"http://127.0.0.1:8000{path}"
+    absolute = f"https://media.example.com{path}"
+    assert resolve(absolute, None) == absolute
+    assert resolve(None, "http://127.0.0.1:8000") is None
+    for link, origin in ((path, None), ("//evil.example/x", "http://127.0.0.1:8000")):
+        with pytest.raises(ValueError):
+            resolve(link, origin)
+
+
+@pytest.mark.parametrize("base", [None, "https://public.example"])
+async def test_client_example_reads_real_tool_results(base: str | None) -> None:
+    """文件範例可直接處理正式工具結果，X 動畫計為影片，不可用項目分列。"""
+
+    class MixedExtractor(FakeExtractor):
+        """在圖片與動畫之後附上一個無法直接下載的項目。"""
+
+        async def extract(self, target: ValidatedExtractionTarget) -> list[dict[str, object]]:
+            """將最後一項標為非漸進式，沿用正式正規化判定。"""
+            records = await super().extract(target)
+            records[-1]["progressive"] = False
+            return records
+
+    settings = Settings(public_base_url=base)
+    service, _ = make_service(
+        settings=settings,
+        extractor=MixedExtractor(media_types=("image", "animated_gif", "video"), preview=False),
+    )
+    limiter = RequestLimiter(max_extractions=1, max_downloads=1)
+    result = await execute_tool(
+        ExtractionCoordinator(service, limiter=limiter),
+        {"url": X_URL},
+        public_base_url=base,
+    )
+    namespace, _ = load_client_example()
+    summary = namespace["summarize"](result)
+    assert (summary["image"], summary["video"]) == (1, 1)
+    assert (summary["downloadable"], summary["unavailable"]) == (2, 1)
+    assert summary["order"] == ["image", "video"]
+    assert json.loads(result.content[0].text) == result.structured_content
+    link = result.structured_content["media"][0]["download_url"]
+    resolved = namespace["resolve_link"](link, "http://127.0.0.1:8000")
+    assert resolved.startswith(f"{base or 'http://127.0.0.1:8000'}/api/media/")
+
+
+def test_operations_client_section_covers_expiry_and_codes() -> None:
+    """說明失效後由使用者決定重新擷取、不假定期限，並建議依 code 分流。"""
+    guide = (PROJECT_ROOT / "OPERATIONS.md").read_text(encoding="utf-8")
+    section = guide.partition("### Client 端解讀結果")[2].partition("\n### ")[0]
+    for text in ("404", "410", "重新擷取", "使用者決定", "依 `code`", "不代表下載失敗", "不要記錄"):
+        assert text in section, text
+    limit = section.partition("`extraction_limit_exceeded`")[2].partition("。")[0]
+    assert "Story 清單" in limit and "單則連結" in limit
+    assert "單篇" in limit and "服務管理者" in limit
+    assert re.search(r"\d+\s*(?:秒|分鐘|小時)", section) is None

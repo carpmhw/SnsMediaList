@@ -1117,6 +1117,45 @@ body:has(#media-viewer[open]) .quick-actions {
   font-size: 0.84rem;
 }
 
+.expiry-note {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.expiry-note[hidden] {
+  display: none;
+}
+
+.expiry-note[data-state="soon"],
+.expiry-note[data-state="expired"] {
+  border-left: 1px solid var(--danger);
+  padding-left: 9px;
+  color: var(--danger);
+}
+
+.download-state {
+  margin: 0;
+  border-left: 1px solid var(--line);
+  padding-left: 9px;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.download-state[hidden] {
+  display: none;
+}
+
+.download-state[data-state="saved"] {
+  border-left-color: var(--success);
+  color: var(--success);
+}
+
+.download-state[data-state="failed"] {
+  border-left-color: var(--danger);
+  color: var(--danger);
+}
+
 .media-card:has(.media-selection:checked) {
   border-color: var(--accent);
   outline: 2px solid var(--accent);
@@ -1165,7 +1204,7 @@ body:has(#media-viewer[open]) .quick-actions {
   min-width: 0;
 }
 
-/* 桌面保留 hover／focus-within 揭露；預留高度避免揭露時推擠卡片。 */
+/* 桌面以滑鼠停留或鍵盤焦點顯示明細，避免滑鼠關閉檢視器後還原的焦點讓明細常駐。 */
 .media-metadata {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -1177,7 +1216,7 @@ body:has(#media-viewer[open]) .quick-actions {
 }
 
 .media-card:hover .media-metadata,
-.media-card:focus-within .media-metadata {
+.media-card:has(:focus-visible) .media-metadata {
   opacity: 1;
 }
 

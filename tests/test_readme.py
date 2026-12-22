@@ -119,6 +119,16 @@ def test_readme_documents_bounded_client_side_batch_workflow() -> None:
         "單檔百分比",
         "原生下載",
         "背景",
+        "已交給瀏覽器",
+        "已中斷加未開始",
+        "不會自動刪除",
+        "選取未處理項目",
+        "之後若以單檔「下載」或檢視確認某項參照過期，該項會從候選移除",
+        "連結預估約剩",
+        "最後 60 秒",
+        "不會自動重新分析",
+        "重新分析尚未完成時，此組的「下載選取項目」、固定列下載與「重試失敗項目」都暫停",
+        "此組下載進行中（含挑選資料夾）則無法提前重新分析",
     ):
         assert required_text in readme
 
@@ -153,6 +163,55 @@ def test_readme_documents_explicit_mcp_activation_and_media_origins() -> None:
         "REST API 無論是否設定都維持相對連結",
         "deployment-owned override",
         "path prefix",
+        "帳號當下 Story 清單",
+        "最高 20 則",
+        "依 `code` 判讀",
+        "文案可能調整",
+        "重新擷取",
+        "OPERATIONS.md#client-端解讀結果",
     ):
-        assert text in section
+        assert text in section, text
     assert "SNS_MEDIA_MCP_ENABLED=true docker compose" not in section
+
+
+def test_readme_covers_mcp_codes_with_rest_statuses() -> None:
+    """避免 MCP 新增公開碼後，常見錯誤表漏列或誤用 HTTP 狀態。"""
+    from sns_media_list.errors import ERROR_STATUS
+    from sns_media_list.mcp.tools import _PUBLIC_MESSAGES
+
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.partition("## 常見錯誤")[2].partition("\n## ")[0]
+    rows = dict(re.findall(r"^\| `(\w+)` \| (\d+) \|", section, re.MULTILINE))
+    assert not (_PUBLIC_MESSAGES.keys() - rows.keys())
+    for code in _PUBLIC_MESSAGES:
+        assert rows[code] == str(ERROR_STATUS[code])
+    assert "REST HTTP" in section and "MCP" in section and "isError" in section
+
+
+def test_readme_limit_guidance_distinguishes_posts_from_stories() -> None:
+    """單篇超量時應指引聯絡管理者，避免誤導使用者改貼 Story。"""
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    row = readme.partition("| `extraction_limit_exceeded` |")[2].partition("\n")[0]
+    assert "Story 清單" in row and "單則連結" in row
+    assert "單篇" in row and "服務管理者" in row
+
+
+def test_readme_error_guidance_matches_web_messages() -> None:
+    """README 的分析錯誤指引與網頁固定訊息一致，並說明手動重試。"""
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    script = (PROJECT_ROOT / "src/sns_media_list/static/app.js").read_text(encoding="utf-8")
+    section = readme.partition("## 常見錯誤")[2].partition("\n## ")[0]
+    rows = {
+        "local_rate_limited": "分析請求額度或同時處理數已達上限",
+        "upstream_rate_limited": "過幾分鐘再重試",
+        "platform_authentication_failed": "核對平台登入設定",
+        "capacity_exceeded": "連結到期釋放",
+        "extraction_limit_exceeded": "單則連結",
+    }
+    for code, phrase in rows.items():
+        row = re.search(rf"^\|\s*`{code}`\s*\|[^\n]*$", section, re.MULTILINE)
+        assert row is not None, code
+        assert phrase in row.group(), code
+        assert phrase in script, code
+    for text in ("單筆、批次與重新分析", "不需要也不接受 Cookie", "不會自動重試", "手動重試"):
+        assert text in section, text
